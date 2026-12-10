@@ -861,7 +861,7 @@ def update_request(install,stage,seconds):
                 'cancelled' if isinstance(exc,InterruptedError) else
                 'timeout' if isinstance(exc,TimeoutError) or isinstance(getattr(exc,'reason',None),TimeoutError) else
                 'tls' if isinstance(getattr(exc,'reason',exc),ssl.SSLError) else
-                'connection' if isinstance(exc,urllib.error.URLError) else
+                'connection' if isinstance(exc,(ConnectionError,http.client.IncompleteRead,urllib.error.URLError)) else
                 'validation' if isinstance(exc,ValueError) else type(exc).__name__)
         phase=getattr(_request_local,'network_stage',None) or stage
         wait=vars(exc).get('wait_seconds',0)
@@ -897,7 +897,7 @@ def retry_download(operation,*,index_swap=False,source_url=None):
         download_checkpoint()
         try:return operation()
         except (TimeoutError,ConnectionError,http.client.IncompleteRead,urllib.error.URLError) as exc:
-            download_checkpoint()
+            if _cancel_event is not None and _cancel_event.is_set():download_checkpoint()
             headers=(getattr(exc,'headers',None) or {})
             limited=isinstance(exc,urllib.error.HTTPError) and exc.code==403 and (
                 headers.get('Retry-After') is not None or headers.get('X-RateLimit-Remaining')=='0')
@@ -906,6 +906,7 @@ def retry_download(operation,*,index_swap=False,source_url=None):
                 or limited or isinstance(getattr(exc,'reason',None),(TimeoutError,ConnectionError)))
             if not transient:raise
             delay=2**attempt
+            server_wait_required=False
             if isinstance(exc,urllib.error.HTTPError):
                 retry_after=headers.get('Retry-After')
                 try:
@@ -919,7 +920,8 @@ def retry_download(operation,*,index_swap=False,source_url=None):
                 except (ValueError,TypeError,KeyError,OverflowError):raise exc
                 # A long cooldown cannot fit the command lease. Never shorten
                 # it or spin requests before the server allows another attempt.
-                if (limited or exc.code in (429,503)) and getattr(_request_local,'root',None) is not None:
+                server_wait_required=limited or exc.code in (429,503) or retry_after is not None
+                if server_wait_required and getattr(_request_local,'root',None) is not None:
                     origins={urllib.parse.urlsplit(exc.filename).netloc}
                     if source_url:origins.add(urllib.parse.urlsplit(source_url).netloc)
                     with _shared.lock:
@@ -931,11 +933,15 @@ def retry_download(operation,*,index_swap=False,source_url=None):
             delay+=random.uniform(0,min(2,delay))
             end=getattr(_request_local,'deadline',None)
             if end is not None and delay>=end-time.monotonic():
-                raise UpdateDeferred(getattr(_request_local,'stage',None) or 'network','server_cooldown',delay) from exc
+                if server_wait_required:
+                    raise UpdateDeferred(getattr(_request_local,'stage',None) or 'network','server_cooldown',delay) from exc
+                raise
             report_progress('업데이트 서버 응답 지연·연결 끊김 · 자동 재시도 '+str(attempt+2)+'/3')
             if _cancel_event is not None:
                 if _cancel_event.wait(delay):download_checkpoint()
             else:time.sleep(delay)
+            # A slow response or overslept retry must not hide the last I/O failure.
+            if end is not None and time.monotonic()>=end:raise
 
 
 def _download_uncached(url):
@@ -943,9 +949,6 @@ def _download_uncached(url):
     if urllib.parse.urlparse(url).scheme != 'https':
         raise ValueError('HTTPS download required')
     parsed=urllib.parse.urlsplit(url)
-    _request_local.network_stage=('index' if parsed.path.endswith('/DEV_index.json') else
-        'archive' if parsed.path.endswith('.zip') else
-        'history' if parsed.hostname=='api.github.com' else 'metadata')
     mutable_index=(parsed.hostname=='github.com' and re.fullmatch(
         '/'+re.escape(STABLE_REPOSITORY)+r'/releases/download/v\d+\.\d+\.\d+/DEV_index\.json',parsed.path) is not None)
     def request():
@@ -977,6 +980,9 @@ def _download_uncached(url):
 
 def download(url):
     parsed=urllib.parse.urlsplit(url)
+    _request_local.network_stage=('index' if parsed.path.endswith('/DEV_index.json') else
+        'archive' if parsed.path.endswith('.zip') else
+        'history' if parsed.hostname=='api.github.com' else 'metadata')
     metadata=parsed.path.endswith('.json') or (parsed.hostname=='api.github.com' and '/releases' in parsed.path)
     if not metadata or getattr(_request_local,'root',None) is None:return _download_uncached(url)
     ttl=3 if parsed.path.endswith('/DEV_index.json') else 120
