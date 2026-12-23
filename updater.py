@@ -1,10 +1,18 @@
-"""Offline, stdlib-only updater for shared-v1 project payloads. Run with app closed."""
+"""Stdlib-only DKB updater: fetch what differs, replace it, roll forward.
+
+No leftover file may ever block an update. Whether an update is running is
+decided by named mutexes, which Windows releases when a process dies, never by
+the existence of a lock, stage, backup or journal file. Every program file is
+accepted only when its SHA256 equals the authenticated release manifest.
+"""
 from pathlib import Path
 import argparse
+import errno
 import hashlib
 import json
 import os
 import shutil
+import stat
 import zipfile
 import ctypes
 from ctypes import wintypes
@@ -25,14 +33,19 @@ import math
 import threading
 import types
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from email.utils import parsedate_to_datetime
 from contextlib import contextmanager
 
 BUNDLE_CONTRACT='biol-dkb-distribution-v1'
 BUNDLE_MANIFEST='distribution-manifest.json'
+# Published updaters look for these exact bytes before installing this file.
 BACKUP_OPTIONAL_PROTOCOL=1
 LIVE_PREPARATION_PROTOCOL=1
-UNBACKED_MARKER='unbacked-update.json'
+# prepare_update(install, offer) installs exactly the release that was approved.
+OFFER_PREPARATION_PROTOCOL=1
+JOURNAL='pending.json'
+LOCK_WAIT=20
 _progress_callback = None
 
 
@@ -46,196 +59,23 @@ def report_progress(message):
         _progress_callback(message)
 
 
-def files_baseline(files):
-    return hashlib.sha256(json.dumps(files,sort_keys=True,separators=(',', ':')).encode()).hexdigest()
-
-
-def managed_root(install):
-    root=Path(install).resolve()
-    for candidate in (root,root.parent):
-        manifest=candidate/BUNDLE_MANIFEST
-        if not manifest.is_file():manifest=candidate/'.update/backup'/BUNDLE_MANIFEST
-        if not manifest.is_file():manifest=candidate.with_name(candidate.name+'.update-backup')/BUNDLE_MANIFEST
-        if manifest.is_file():
-            value=json.loads(manifest.read_text(encoding='utf-8'))
-            if value.get('contract')!=BUNDLE_CONTRACT or value.get('project')!='DKB' or value.get('app_dir')!='DKB_Auto':raise ValueError('Invalid bundle identity')
-            if root not in (candidate,candidate/'DKB_Auto'):continue
-            return candidate
-    return root
-
-
-def manifest_name(root):return BUNDLE_MANIFEST if (root/BUNDLE_MANIFEST).exists() else 'package-manifest.json'
-
-
-def installed_manifest(install):
-    root=managed_root(install)
-    return json.loads((root/manifest_name(root)).read_text(encoding='utf-8'))
-
-
-def workspace(install,*,create=True):
-    install=managed_root(install)
-    bundle=(install/BUNDLE_MANIFEST).is_file() or (install/'.update/backup'/BUNDLE_MANIFEST).is_file()
-    if bundle:
-        home=install/'.update'
-        if home.is_symlink() or (home.exists() and getattr(home.lstat(),'st_file_attributes',0)&1024):
-            raise ValueError('Linked update workspace unsupported')
-        if create:home.mkdir(exist_ok=True)
-        return home/'backup',home/'stage',home/'lock'
-    return tuple(install.with_name(install.name+suffix) for suffix in ('.update-backup','.update-stage','.update-lock'))
-
-
-def verify_installed(install):
-    manifest=installed_manifest(install)
-    for name,value in manifest['files'].items():
-        if not user_file(name) and digest(safe(install,name))!=value:
-            raise ValueError('Installed file SHA256 mismatch: '+name)
-    return manifest
-
-
-def _archive_backup(source,target):
-    """Retry transient Windows directory locks without discarding old bytes."""
-    for attempt in range(5):
-        try:
-            os.replace(source,target)
-            return
-        except PermissionError as error:
-            if getattr(error,'winerror',None) not in (5,32,33):raise
-            if attempt==4:
-                report_progress('이전 업데이트 백업 보관 실패 · 현재 설치·백업 유지 · 파일 사용 프로그램과 동기화 상태 확인 필요')
-                raise
-            report_progress('이전 업데이트 백업 사용 중 · 보관 재시도 %d/4'%(attempt+1))
-            time.sleep(.5)
-
-
-def prepare_workspace(install, preserve_damaged=False):
-    """Retain completed backups internally; never discard interrupted work."""
-    install=managed_root(install)
-    if not (install/BUNDLE_MANIFEST).is_file():return
-    backup,stage,lock=workspace(install)
-    legacy=tuple(install.with_name(install.name+s) for s in ('.update-backup','.update-stage','.update-lock'))
-    if stage.exists() or lock.exists() or any((backup.parent/n).exists() for n in ('transaction.json','transaction.tmp')) or any(p.exists() for p in legacy[1:]):
-        raise RuntimeError('Previous update interrupted; inspect before applying')
-    retained=[p for p in (backup,legacy[0]) if p.exists()]
-    if retained:
-        receipt=backup.parent/'accepted.json'
-        accepted=False
-        try:accepted=json.loads(receipt.read_text(encoding='utf-8'))['manifest_sha256']==digest(install/BUNDLE_MANIFEST)
-        except (OSError,ValueError,KeyError):pass
-        if (not accepted or legacy[0].exists()
-                or (backup in retained and not (backup/BUNDLE_MANIFEST).is_file())):
-            try:verify_installed(install)
-            except (OSError,ValueError):
-                # Complete backups can be archived without discarding evidence.
-                # Partial/interrupted work still requires explicit recovery.
-                if not preserve_damaged or any(not (p/BUNDLE_MANIFEST).is_file() for p in retained):raise
-                accepted=False
-        if accepted:prune_history(install)
-        history=backup.parent/'history'
-        try:history.mkdir(exist_ok=True)
-        except PermissionError as error:
-            if getattr(error,'winerror',None) not in (5,32,33):raise
-            report_progress('이전 백업 보관 폴더 접근 불가 · 기존 백업 유지 · 로컬 복구 백업 없이 업데이트 계속')
-            return False
-        for path in retained:
-            if path==backup and not (path/BUNDLE_MANIFEST).is_file():
-                # Manual rollback can leave a partial backup directory. Preserve
-                # it, but only after proving the current installation is intact.
-                if (path.is_symlink() or getattr(path.lstat(),'st_file_attributes',0)&1024
-                        or history.is_symlink() or getattr(history.lstat(),'st_file_attributes',0)&1024
-                        or path.resolve().parent!=backup.parent.resolve()
-                        or history.resolve().parent!=backup.parent.resolve()):
-                    raise ValueError('Linked incomplete backup unsupported')
-                target=history/('incomplete-'+uuid.uuid4().hex)
-                try:_archive_backup(path,target)
-                except PermissionError as error:
-                    if getattr(error,'winerror',None) not in (5,32,33):raise
-                    report_progress('이전 백업 보관 생략 · 기존 백업 유지 · 로컬 복구 백업 없이 업데이트 계속')
-                    return False
-                report_progress('불완전한 백업 별도 보관 · 현재 설치 검증 완료 · '+str(target))
-                continue
-            old=json.loads((path/BUNDLE_MANIFEST).read_text(encoding='utf-8'))
-            if old.get('contract')!=BUNDLE_CONTRACT or old.get('project')!='DKB':raise ValueError('Invalid retained backup')
-            try:_archive_backup(path,history/('backup-'+uuid.uuid4().hex))
-            except PermissionError as error:
-                if getattr(error,'winerror',None) not in (5,32,33):raise
-                report_progress('이전 백업 보관 생략 · 기존 백업 유지 · 로컬 복구 백업 없이 업데이트 계속')
-                return False
-        receipt.unlink(missing_ok=True)
-    legacy_log=install.with_name('DKB-update.log')
-    if legacy_log.is_file():
-        logs=backup.parent/'logs';logs.mkdir(exist_ok=True)
-        os.replace(legacy_log,logs/('legacy-'+uuid.uuid4().hex+'.log'))
-
-
-def prune_history(install):
-    """Remove only completed DKB history; preserve the current rollback backup."""
-    install=managed_root(install)
-    backup,stage,lock=workspace(install)
-    if backup.parent!=install/'.update':return
-    if stage.exists() or lock.exists() or (backup.parent/'transaction.json').exists():return
-    history=backup.parent/'history'
-    if not history.exists():return
-    def linked(path):
-        return path.is_symlink() or bool(getattr(path.lstat(),'st_file_attributes',0)&1024)
+def log_update(root,message):
+    """Same file the handoff window writes; it is included in log uploads."""
     try:
-        if linked(history) or history.resolve().parent!=backup.parent.resolve():
-            raise ValueError('Linked history directory unsupported')
-        for path in history.iterdir():
-            if not path.name.startswith('backup-'):continue
-            try:
-                if linked(path) or path.resolve().parent!=history.resolve() or not path.is_dir():
-                    raise ValueError('Invalid history backup path')
-                old=json.loads((path/BUNDLE_MANIFEST).read_text(encoding='utf-8'))
-                if old.get('contract')!=BUNDLE_CONTRACT or old.get('project')!='DKB':
-                    raise ValueError('Invalid history backup identity')
-                # Refuse junctions throughout the tree before recursive removal.
-                for home,dirs,files in os.walk(path,followlinks=False):
-                    if any(linked(Path(home)/name) for name in (*dirs,*files)):
-                        raise ValueError('Linked history backup contents unsupported')
-                report_progress('과거 업데이트 백업 정리 중...')
-                shutil.rmtree(path)
-            except (OSError,ValueError) as exc:
-                report_progress('과거 백업 정리 보류 · '+path.name+' · '+str(exc))
-    except (OSError,ValueError) as exc:
-        report_progress('과거 업데이트 백업 정리 보류 · '+str(exc))
+        path=Path(root)/'.update/logs/DKB-update.log'
+        if linked(path.parent.parent) or linked(path.parent) or linked(path):return
+        path.parent.mkdir(parents=True,exist_ok=True)
+        if path.exists() and path.stat().st_size>262144:os.replace(path,path.with_name('DKB-update.previous.log'))
+        with path.open('a',encoding='utf-8') as stream:
+            stream.write(time.strftime('%Y-%m-%d %H:%M:%S ')+message+'\n')
+    except OSError:pass
 
 
-def accept(install):
-    """Restart acknowledged; retain rollback without blocking the next update."""
-    install=managed_root(install)
-    if not (install/BUNDLE_MANIFEST).is_file():return
-    backup,stage,lock=workspace(install)
-    (backup.parent/'accepted.json').write_text(json.dumps({'manifest_sha256':digest(install/BUNDLE_MANIFEST)}),encoding='utf-8')
-    prune_history(install)
-
-
-def swap_payload(install,source,backup):
-    """Keep the installation root stable; move children on the same volume."""
-    journal=backup.parent/'transaction.json'
-    state={'old':[], 'new':[]}
-    def save():
-        temp=journal.with_suffix('.tmp')
-        temp.write_text(json.dumps(state),encoding='utf-8');os.replace(temp,journal)
-    backup.mkdir()
-    try:
-        for path in list(install.iterdir()):
-            if path.name=='.update':continue
-            state['old'].append(path.name);save()
-            os.replace(path,backup/path.name)
-        for path in list(source.iterdir()):
-            state['new'].append(path.name);save()
-            os.replace(path,install/path.name)
-    except BaseException:
-        # Entries recorded before each move also cover interrupted renames.
-        for name in reversed(state['new']):
-            path=install/name
-            if path.exists():os.replace(path,source/name)
-        for name in reversed(state['old']):
-            path=backup/name
-            if path.exists():os.replace(path,install/name)
-        backup.rmdir();journal.unlink(missing_ok=True)
-        raise
-    source.rmdir();journal.unlink()
+def linked(path):
+    """Junctions/symlinks only. OneDrive and dedup placeholders are plain files."""
+    try:value=os.lstat(path)
+    except OSError:return False
+    return stat.S_ISLNK(value.st_mode) or bool(getattr(value,'st_reparse_tag',0)&0x20000000)
 
 
 def user_file(name):
@@ -248,34 +88,6 @@ def user_file(name):
         part.casefold() in {'settings', 'logs', 'data', 'backups', 'audit', '__pycache__'} for part in p.parts)
 
 
-@contextmanager
-def app_closed(install, identity_root=None):
-    """Own the same named object as the existing runtime while swapping files."""
-    root = Path(identity_root) if identity_root is not None else managed_root(install)
-    if not root.exists():
-        root = root.with_name(root.name + '.update-backup')
-    old = json.loads((root / manifest_name(root)).read_text(encoding='utf-8'))
-    app=root/old['app_dir'] if old.get('contract')==BUNDLE_CONTRACT else root
-    product = json.loads((app / 'runtime/products' / (old['project'] + '.json')).read_text(encoding='utf-8'))
-    if old['project'] != 'DKB' or product.get('product_code') != old['project']:
-        raise ValueError('This updater only manages its configured DKB project')
-    app_id = product.get('app_id', old['project'])
-    k = ctypes.WinDLL('kernel32', use_last_error=True)
-    k.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
-    k.CreateMutexW.restype = wintypes.HANDLE
-    k.CloseHandle.argtypes = [wintypes.HANDLE]
-    ctypes.set_last_error(0)
-    handle = k.CreateMutexW(None, False, 'Local\\BIOL_Project_Runtime_SingleInstance_' + app_id)
-    if not handle:
-        raise ctypes.WinError(ctypes.get_last_error())
-    try:
-        if ctypes.get_last_error() == 183:
-            raise RuntimeError('Project is running; close it before updating')
-        yield
-    finally:
-        k.CloseHandle(handle)
-
-
 def digest(path):
     h = hashlib.sha256()
     with Path(path).open('rb') as f:
@@ -283,495 +95,470 @@ def digest(path):
     return h.hexdigest()
 
 
+def matches(path,sha):
+    try:return digest(path)==sha
+    except OSError:return False
+
+
 def safe(root, name):
-    p = Path(name)
-    root = Path(root).resolve()
-    target = (root / p).resolve()
-    if p.is_absolute() or ':' in name or (p.parts and p.parts[0].casefold()=='.update') or target == root or not target.is_relative_to(root):
-        raise ValueError('Unsafe package path: ' + name)
-    return target
+    parts=name.split('/') if isinstance(name,str) else ()
+    if (not parts or any(c in name for c in '\\:\0') or parts[0].casefold()=='.update'
+            or any(p in ('','.','..') or p.endswith((' ','.')) for p in parts)):
+        raise ValueError('Unsafe package path: '+str(name))
+    return Path(root,*parts)
 
 
-def _apply_without_backup(install,stage,new,removed):
-    """User-authorized managed-file replacement; never reuse a stale backup."""
-    updater=stage/'DKB_Auto_Updater/updater.py'
-    if updater.is_file() and b'BACKUP_OPTIONAL_PROTOCOL=1' not in updater.read_bytes():
-        raise ValueError('Target updater does not support backup-free recovery markers; compatible full install required')
-    # Staging and package verification remain mandatory before the first write.
-    for name,sha in new['files'].items():
-        path=safe(stage,name)
-        if not path.is_file() or digest(path)!=sha:raise ValueError('Staged file SHA256 mismatch: '+name)
-    marker=install/'.update'/UNBACKED_MARKER
-    for path in (marker,marker.with_suffix('.tmp')):
-        if path.is_symlink() or (path.exists() and getattr(path.lstat(),'st_file_attributes',0)&1024):
-            raise ValueError('Linked backup-free update marker unsupported')
-    state={'state':'applying','manifest_sha256':digest(stage/BUNDLE_MANIFEST)}
-    _recovery_write(marker,state)
-    report_progress('로컬 복구 백업 없이 업데이트 적용 · 기존 백업·사용자 설정 보존')
-    for name,sha in sorted(new['files'].items()):
-        source,target=safe(stage,name),safe(install,name)
-        if target.is_file() and digest(target)==sha:continue
-        target.parent.mkdir(parents=True,exist_ok=True)
-        os.replace(source,target)
-    for name in removed:safe(install,name).unlink(missing_ok=True)
-    for name,sha in new['files'].items():
-        if digest(safe(install,name))!=sha:raise ValueError('Installed file SHA256 mismatch: '+name)
-    # Publish the new manifest only after every managed file is confirmed.
-    os.replace(stage/BUNDLE_MANIFEST,install/BUNDLE_MANIFEST)
-    verify_installed(install)
-    state['state']='complete';_recovery_write(marker,state)
-    shutil.rmtree(stage)
-    return 'Applied and verified without a local rollback backup; previous retained backup unchanged'
+def target_path(root,name):
+    """A destination for writing; never follow a link out of the installation."""
+    path=safe(root,name)
+    for parent in path.parents:
+        if parent==Path(root):return path
+        if linked(parent):raise ValueError('Linked installation folder unsupported: '+name)
+    raise ValueError('Unsafe package path: '+name)
 
 
-def apply(install, archive, expected_sha256):
-    install, archive = managed_root(install), Path(archive).resolve()
-    backup_optional=prepare_workspace(install, preserve_damaged=True) is False
-    backup,stage,lock=workspace(install)
-    report_progress('다운로드 파일 검증 중...')
-    if digest(archive) != expected_sha256:
-        raise ValueError('ZIP SHA256 mismatch; installation unchanged')
-    if (backup.exists() and not backup_optional) or stage.exists():
-        raise RuntimeError('Previous update pending; recover before retry')
-    with lock.open('x'):
-        pass
-    swapped = False
-    try:
-        old = installed_manifest(install)
-        bundle=old.get('contract')==BUNDLE_CONTRACT
-        marker=BUNDLE_MANIFEST if bundle else 'package-manifest.json'
-        with zipfile.ZipFile(archive) as z:
-            names = z.namelist()
-            if len({n.casefold() for n in names}) != len(names): raise ValueError('Duplicate ZIP paths')
-            new = json.loads(z.read(marker))
-            if new.get('update_base_files_sha256') is not None and new['update_base_files_sha256']!=files_baseline(old['files']):
-                raise ValueError('Installed baseline changed after download')
-            if bundle and (new.get('contract')!=BUNDLE_CONTRACT or new.get('app_dir')!='DKB_Auto'):raise ValueError('Invalid bundle update')
-            if old['project'] != new['project']: raise ValueError('Project mismatch')
-            if any(user_file(n) for n in new['files']) or any(user_file(n) for n in new.get('removed', [])):
-                raise ValueError('User files cannot be updated or deleted')
-            if not bundle and old['runtime_version'] != new['runtime_version']:
-                raise ValueError('Runtime version change requires separate installation/release')
-            for n in names:
-                safe(stage, n)
-                if n == 'license.dat':
-                    # Full-install convenience file only; never replace a user's key.
-                    if z.getinfo(n).file_size > 512 or json.loads(z.read(n).decode('utf-8-sig')) != {'license_key': ''}:
-                        raise ValueError('Release license must be an empty placeholder')
-                    continue
-                if n != marker and n not in new['files']: raise ValueError('Unlisted ZIP file')
-            removed = {n for n in set(old['files']) - set(new['files']) if not user_file(n)}
-            if removed != set(new.get('removed', [])): raise ValueError('Deletion manifest mismatch')
-            report_progress('현재 설치 파일 검증 중...')
-            for n, h in old['files'].items():
-                if user_file(n): continue
-                p = safe(install, n)
-                if not p.is_file() or digest(p) != h:
-                    # Never use damaged bytes as the base of a new install.
-                    # Only verified replacement bytes (or declared removal)
-                    # make an old mismatch irrelevant to the target payload.
-                    if n in removed:continue
-                    if (n not in names or n not in new['files']
-                            or hashlib.sha256(z.read(n)).hexdigest()!=new['files'][n]):
-                        raise ValueError('Local managed file changed; verified repair required: ' + n)
-                    report_progress('손상 파일 복구 준비: '+n)
-            # Reject reparse links; staging must never write outside this installation.
-            report_progress('설치 경로 확인 중...')
-            if any(p.is_symlink() or (getattr(p.lstat(), 'st_file_attributes', 0) & 1024)
-                   for top in install.iterdir() if top.name!='.update'
-                   for p in ([top,*top.rglob('*')] if top.is_dir() else [top])): raise ValueError('Linked installation unsupported')
-            report_progress('복구용 설치본 준비 중...')
-            def stage_file(source,target):
-                name=Path(source).relative_to(install).as_posix()
-                # Unchanged managed files share bytes only; never write through
-                # these links. User files keep the original independent copy.
-                if bundle and name in old['files'] and not user_file(name):
-                    try:os.link(source,target);return target
-                    except OSError:pass
-                return shutil.copy2(source,target)
-            shutil.copytree(install, stage,copy_function=stage_file,
-                ignore=lambda home,names: ['.update'] if Path(home)==install else [])
-            for n in removed: safe(stage, n).unlink(missing_ok=True)
-            report_progress('변경 파일 적용 중...')
-            for n in names:
-                if n == 'license.dat': continue
-                target = safe(stage, n)
-                if n not in old['files'] and n != marker and target.exists():
-                    raise ValueError('Unmanaged file collision: ' + n)
-                target.parent.mkdir(parents=True, exist_ok=True)
-                # Break any staging hard link before replacing managed bytes.
-                target.unlink(missing_ok=True)
-                target.write_bytes(z.read(n))
-            report_progress('업데이트 파일 검증 중...')
-            for n, h in new['files'].items():
-                if bundle and old['files'].get(n)==h and n not in names:continue
-                p = safe(stage, n)
-                if not p.is_file() or digest(p) != h: raise ValueError('File SHA256 mismatch: ' + n)
-        report_progress('설치본 교체 중...')
-        if bundle:
-            marker_path=install/'.update'/UNBACKED_MARKER
-            if backup_optional:
-                result=_apply_without_backup(install,stage,new,removed);swapped=True
-                return result
-            # A new normal backup supersedes the old backup-free completion marker.
-            if marker_path.exists():
-                if json.loads(marker_path.read_text(encoding='utf-8')).get('state')!='complete':
-                    raise RuntimeError('Interrupted backup-free update; verified full installation required')
-                marker_path.unlink()
-            try:swap_payload(install,stage,backup)
-            except PermissionError as error:
-                if (getattr(error,'winerror',None) not in (5,32,33)
-                        or backup.exists() or (backup.parent/'transaction.json').exists()):raise
-                result=_apply_without_backup(install,stage,new,removed);swapped=True
-                return result
-            swapped=True
-        else:
-            os.replace(install, backup)
-            try:
-                os.replace(stage, install);swapped=True
-            except BaseException:
-                os.replace(backup, install);raise
-        # Keep the previous version until explicit finish/recover.
-        return 'Applied and verified; previous version retained at ' + str(backup)
-    except Exception as exc:
-        report_progress('업데이트 적용 실패: '+str(exc))
-        raise
-    finally:
-        failing=sys.exc_info()[0] is not None
-        try:
-            unbacked=backup.parent/UNBACKED_MARKER
-            interrupted_unbacked=(unbacked.exists() and json.loads(unbacked.read_text(encoding='utf-8')).get('state')=='applying')
-            if not swapped and stage.exists() and not (backup.parent/'transaction.json').exists() and not interrupted_unbacked:
-                report_progress('실패한 임시 설치본 정리 중...')
-                shutil.rmtree(stage)
-            if not (backup.parent/'transaction.json').exists() and not interrupted_unbacked:lock.unlink(missing_ok=True)
-        except OSError as exc:
-            report_progress('임시 설치본 정리 실패: '+str(exc))
-            if not failing:raise
-
-
-def recover(install):
-    install = managed_root(install)
-    if (install/'.update'/UNBACKED_MARKER).exists():
-        raise RuntimeError('No current rollback backup; preserved older backup must not be restored automatically. Use a verified full installation.')
-    backup,stage,lock=workspace(install)
-    # Explicit recovery is only for a stopped updater/app, including interrupted swaps.
-    if not backup.is_dir(): raise ValueError('No backup; original installation must be checked manually')
-    if stage.exists(): raise ValueError('Stage remains; preserve it and inspect before recovery')
-    # Rolling back program files must not roll back a newly entered user key.
-    # Empty full-install placeholders must never replace the retained real key.
-    if install.is_dir():
-        old=json.loads((backup/manifest_name(backup)).read_text(encoding='utf-8'))
-        prefix=old['app_dir']+'/' if old.get('contract')==BUNDLE_CONTRACT else ''
-        for path in (p for top in install.iterdir() if top.name!='.update'
-                     for p in (top.rglob('*') if top.is_dir() else [top])):
-            if path.is_file() and not path.is_symlink() and user_file(path.relative_to(install).as_posix()):
-                name=path.relative_to(install).as_posix()
-                if name in (prefix+'license.dat',prefix+'settings/license-backup.json'):continue
-                target=safe(backup,name);target.parent.mkdir(parents=True,exist_ok=True)
-                shutil.copy2(path,target)
-        for name in (prefix+'license.dat',prefix+'settings/license-backup.json'):
-            source=safe(install,name)
-            if not source.is_file():continue
-            try:
-                data=json.loads(source.read_text(encoding='utf-8-sig'))
-                key=data.get('license_key')
-                valid=isinstance(key,str) and len(key.strip())>=12 and key!='이 따옴표 안에 키값을 넣어주세요'
-            except (OSError,ValueError,AttributeError):valid=False
-            if valid:
-                target=safe(backup,name);target.parent.mkdir(parents=True,exist_ok=True)
-                shutil.copy2(source,target)
-    if backup.parent==install/'.update':
-        swap_payload(install,backup,stage)
-    else:
-        if install.exists(): os.replace(install, stage)
-        try: os.replace(backup, install)
-        except BaseException:
-            if stage.exists(): os.replace(stage, install)
-            raise
-    if stage.exists(): shutil.rmtree(stage)
-    lock.unlink(missing_ok=True)
-    return 'Previous installation restored'
-
-
-def _recovery_write(path, value):
-    """Persist intent before a rename; an interrupted rename is reconciled by hashes."""
-    temp=path.with_suffix('.tmp')
-    with temp.open('w',encoding='utf-8') as stream:
-        json.dump(value,stream,ensure_ascii=False,sort_keys=True)
-        stream.flush();os.fsync(stream.fileno())
-    os.replace(temp,path)
-
-
-def _recovery_tree(path):
-    """Hash all bytes, including user data; reject links before traversing them."""
-    if path.is_symlink() or (path.exists() and getattr(path.lstat(),'st_file_attributes',0)&1024):
-        raise ValueError('Linked recovery path: '+str(path))
-    if not path.exists():return None
-    if path.is_file():return {'file':digest(path)}
-    result={'dir':{}}
-    for child in sorted(path.iterdir(),key=lambda p:p.name.casefold()):
-        result['dir'][child.name]=_recovery_tree(child)
-    return result
-
-
-def _recovery_name(name):
-    if (not isinstance(name,str) or not name or name in ('.','..') or
-            any(c in name for c in '/\\:') or name.casefold()=='.update' or
-            name.endswith((' ','.'))):
-        raise ValueError('Invalid recovery child name')
-    return name
-
-
-def _recovery_manifest(root):
-    value=json.loads((root/BUNDLE_MANIFEST).read_text(encoding='utf-8'))
-    if (value.get('contract')!=BUNDLE_CONTRACT or value.get('project')!='DKB' or
-            value.get('app_dir')!='DKB_Auto' or not isinstance(value.get('files'),dict)):
-        raise ValueError('Invalid recovery manifest')
-    seen=set()
+def bundle_manifest(data):
+    """Parse and validate a DKB manifest (bytes) before any of its names is used."""
+    value=data if isinstance(data,dict) else json.loads(data)
+    if (not isinstance(value,dict) or value.get('contract')!=BUNDLE_CONTRACT or value.get('project')!='DKB'
+            or value.get('app_dir')!='DKB_Auto' or not isinstance(value.get('files'),dict)):
+        raise ValueError('Invalid bundle identity')
+    if len({n.casefold() for n in value['files']})!=len(value['files']):raise ValueError('Duplicate manifest paths')
     for name,sha in value['files'].items():
-        safe(root,name)
-        if any(part in ('.','..') for part in Path(name).parts) or '\\' in name:
-            raise ValueError('Invalid manifest path')
-        _recovery_name(Path(name).parts[0])
-        if name.casefold() in seen or not isinstance(sha,str) or not re.fullmatch('[0-9a-f]{64}',sha):
-            raise ValueError('Invalid manifest SHA256/path')
-        seen.add(name.casefold())
+        safe('.',name)
+        if user_file(name):raise ValueError('User files cannot be updated or deleted')
+        if not re.fullmatch('[0-9a-f]{64}',str(sha)):raise ValueError('Invalid manifest SHA256: '+name)
     return value
 
 
-def recovery_idle(install):
-    """Inspect real processes, never interpret a leftover lock file as liveness."""
-    import subprocess
-    if os.name!='nt':raise RuntimeError('Cannot establish updater process state on this platform')
-    code=("[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); $ErrorActionPreference='Stop'; @(Get-CimInstance Win32_Process | "
-          "Select-Object ProcessId,ParentProcessId,Name,CommandLine) | ConvertTo-Json -Compress")
+def managed_root(install):
+    root=Path(install).resolve()
+    candidates=[c for c in (root,root.parent) if root in (c,c/'DKB_Auto')]
+    for candidate in candidates:
+        for home in (candidate,candidate/'.update/backup'):
+            try:value=json.loads((home/BUNDLE_MANIFEST).read_text(encoding='utf-8'))
+            except (OSError,ValueError):continue
+            if isinstance(value,dict) and value.get('contract')==BUNDLE_CONTRACT and value.get('project')=='DKB' and value.get('app_dir')=='DKB_Auto':
+                return candidate
+    for candidate in candidates:
+        if bundled(candidate):return candidate
+    return root
+
+
+def bundled(root):
+    """A lost or damaged manifest is repairable: the folder layout identifies a
+    customer installation too. A development checkout never matches."""
+    # An interrupted older updater can hold the whole program in its backup.
+    return ((root/BUNDLE_MANIFEST).is_file()
+            or ((root/'DKB_Auto').is_dir() or (root/'.update/backup/DKB_Auto').is_dir())
+            and ((root/'.update').is_dir() or (root/'DKB_Auto.exe').is_file())
+            and not (root/'DKB_Auto/.git').exists())
+
+
+def manifest_name(root):return BUNDLE_MANIFEST if bundled(Path(root)) else 'package-manifest.json'
+
+
+def installed_manifest(install):
+    """What the last update recorded. Never proof that the files are intact."""
+    root=managed_root(install)
     try:
-        result=subprocess.run(['powershell.exe','-NoProfile','-NonInteractive','-Command',code],
-            capture_output=True,encoding='utf-8-sig',errors='strict',timeout=30,
-            creationflags=0x08000000,check=True)
-        if not result.stdout:raise ValueError('No process inventory output')
-        processes=json.loads(result.stdout)
-        if not isinstance(processes,list) or not processes:raise ValueError('Empty process inventory')
-        by_pid={p['ProcessId']:p for p in processes}
-        if os.getpid() not in by_pid:raise ValueError('Incomplete process inventory')
-        ancestors=set();pid=os.getpid()
-        while pid in by_pid and pid not in ancestors:
-            ancestors.add(pid);pid=by_pid[pid]['ParentProcessId']
-        for process in processes:
-            name=process['Name'].casefold();command=process.get('CommandLine')
-            if name.startswith(('python','dkb','biol')) and not command:
-                raise RuntimeError('Cannot inspect process: '+name)
-            if process['ProcessId'] in ancestors:continue
-            text=(command or '').casefold()
-            if str(install).casefold() in text and name.startswith(('dkb','python')):
-                raise RuntimeError('DKB installation process is still running')
-            if any(token in text for token in ('updater.py','project_update.py','bundle_handoff.py','recover_previous.py')):
-                raise RuntimeError('Update/recovery process is still running')
-    except (OSError,ValueError,KeyError,subprocess.SubprocessError) as exc:
-        raise RuntimeError('Cannot establish updater process state; recovery refused') from exc
+        value=json.loads((root/manifest_name(root)).read_bytes())
+        if not bundled(root):return value
+        if isinstance(value,dict) and (value.get('project','DKB')!='DKB' or value.get('app_dir','DKB_Auto')!='DKB_Auto'):
+            raise RuntimeError('Foreign installation identity')
+        if not isinstance(value,dict) or not value.get('app_version'):raise ValueError('Damaged manifest')
+        return bundle_manifest(value)
+    except (OSError,ValueError,TypeError):
+        if not bundled(root):raise
+        return dict(contract=BUNDLE_CONTRACT,project='DKB',app_dir='DKB_Auto',files={})
 
 
-def _recovery_preflight(root):
-    home=root/'.update';backup=home/'backup';stage=home/'stage'
-    if (home/UNBACKED_MARKER).exists():
-        raise RuntimeError('No current rollback backup; use a verified full installation, older backup preserved')
-    # Scan before reading any manifest/journal, including the workspace itself.
-    for path in (root,home):
-        if path.is_symlink() or (path.exists() and getattr(path.lstat(),'st_file_attributes',0)&1024):
-            raise ValueError('Linked installation/workspace')
-    for child in root.iterdir():
-        if child.name!='.update':_recovery_tree(child)
-    for leaf in ('backup','stage','transaction.json','transaction.tmp','lock','recovery.json','recovery.tmp','accepted.json'):
-        _recovery_tree(home/leaf)
-    state_path=home/'recovery.json'
-    state=json.loads(state_path.read_text(encoding='utf-8')) if state_path.exists() else None
-    pending=any((home/name).exists() for name in ('backup','stage','transaction.json','transaction.tmp','lock'))
-    if state is not None and not isinstance(state,dict):raise ValueError('Invalid recovery progress')
-    if state and (not state.get('complete') or not pending):return state
-    journal_path=home/'transaction.json'
-    journal=None
-    if not journal_path.exists() and (home/'transaction.tmp').exists():journal_path=home/'transaction.tmp'
-    if journal_path.exists():
-        journal=json.loads(journal_path.read_text(encoding='utf-8'))
-        if not isinstance(journal,dict) or set(journal)!={'old','new'}:raise ValueError('Invalid swap journal')
-        for names in journal.values():
-            if not isinstance(names,list):raise ValueError('Invalid swap journal entries')
-            for name in names:_recovery_name(name)
-            if len({n.casefold() for n in names})!=len(names):raise ValueError('Duplicate journal entry')
-        if not backup.is_dir():raise ValueError('Journal backup missing')
-    elif not pending:
-        raise ValueError('No previous installation or interrupted update')
-    # An old child is either in backup or still in install. Intent alone is not proof of a move.
-    old_names=set(p.name for p in backup.iterdir()) if backup.exists() else set()
-    if journal:
-        old_names.update(journal['old'])
-        old_names.update(p.name for p in root.iterdir() if p.name!='.update' and p.name not in journal['new'])
-    elif not backup.exists() or not old_names:
-        old_names.update(p.name for p in root.iterdir() if p.name!='.update')
-    if len({name.casefold() for name in old_names})!=len(old_names):raise ValueError('Ambiguous original child names')
-    selected={}
-    for name in old_names:
-        _recovery_name(name)
-        source=backup/name
-        if not source.exists():
-            source=root/name
-            if journal and name in journal['new'] and not (stage/name).exists():
-                raise ValueError('Original child missing: '+name)
-        if not source.exists():raise ValueError('Original child missing: '+name)
-        selected[name]=source
-    manifest_source=selected.get(BUNDLE_MANIFEST)
-    if manifest_source is None:raise ValueError('Original manifest missing')
-    manifest=_recovery_manifest(manifest_source.parent)
-    # Verify the split old installation before creating a recovery plan or moving anything.
-    for name,sha in manifest['files'].items():
-        parts=Path(name).parts;top=selected.get(parts[0])
-        if top is None:raise ValueError('Original file missing: '+name)
-        path=top.joinpath(*parts[1:])
-        if not user_file(name) and (not path.is_file() or digest(path)!=sha):
-            raise ValueError('Original file SHA256 mismatch: '+name)
-    old_user={}
-    for name,source in selected.items():
-        for path in (source.rglob('*') if source.is_dir() else [source]):
-            relative=Path(name)/path.relative_to(source) if source.is_dir() else Path(name)
-            if path.is_file() and user_file(relative.as_posix()):old_user[relative.as_posix()]=digest(path)
-    for other in (root,stage):
-        if not other.exists():continue
-        for child in other.iterdir():
-            if child.name=='.update':continue
-            for path in (child.rglob('*') if child.is_dir() else [child]):
-                name=path.relative_to(other).as_posix()
-                if path.is_file() and user_file(name):
-                    if name not in old_user or old_user[name]!=digest(path):
-                        raise ValueError('User data copies conflict; preserved: '+name)
-    work=home/('recovery-'+uuid.uuid4().hex)
-    restore=work/'restore';restore.mkdir(parents=True)
-    for name,source in selected.items():
-        target=restore/name
-        if source.is_dir():shutil.copytree(source,target)
-        else:shutil.copy2(source,target)
-        if _recovery_tree(source)!=_recovery_tree(target):
-            raise ValueError('Recovery copy/user data verification failed: '+name)
-    if _recovery_manifest(restore)!=manifest:raise ValueError('Recovery manifest changed')
-    for name,sha in manifest['files'].items():
-        if not user_file(name) and digest(safe(restore,name))!=sha:raise ValueError('Recovery copy verification failed')
-    identity=work/'identity'
-    (identity/'DKB_Auto/runtime/products').mkdir(parents=True)
-    shutil.copy2(restore/BUNDLE_MANIFEST,identity/BUNDLE_MANIFEST)
-    shutil.copy2(restore/'DKB_Auto/runtime/products/DKB.json',identity/'DKB_Auto/runtime/products/DKB.json')
-    operations=[]
-    def move(source,target):
-        operations.append({'source':source.relative_to(root).as_posix(),
-                           'target':target.relative_to(root).as_posix(),'tree':_recovery_tree(source)})
-    for child in root.iterdir():
-        if child.name!='.update':move(child,work/'replaced'/child.name)
-    for child in restore.iterdir():move(child,root/child.name)
-    for name in ('backup','stage','transaction.json','transaction.tmp','lock','accepted.json'):
-        if (home/name).exists():move(home/name,work/'evidence'/name)
-    state={'version':1,'work':work.name,'manifest':manifest,'operations':operations,'next':0,'complete':False}
-    _recovery_write(state_path,state)
-    return state
-
-
-def _recovery_validate(root,state):
-    if (not isinstance(state,dict) or state.get('version')!=1 or
-            not re.fullmatch('recovery-[0-9a-f]{32}',str(state.get('work',''))) or
-            not isinstance(state.get('operations'),list) or type(state.get('next')) is not int or
-            not 0<=state['next']<=len(state['operations']) or type(state.get('complete')) is not bool):
-        raise ValueError('Invalid recovery progress')
-    work=root/'.update'/state['work'];_recovery_tree(work)
-    seen=set()
-    for op in state['operations']:
-        source=op.get('source');target=op.get('target')
-        if not isinstance(source,str) or not isinstance(target,str):raise ValueError('Invalid recovery operation')
-        sp=source.split('/');tp=target.split('/')
-        for part in sp+tp:
-            if part!='.update':_recovery_name(part)
-        valid=(len(sp)==1 and sp[0]!='.update' and tp==['.update',state['work'],'replaced',sp[0]] or
-               len(sp)==4 and sp[3]!='.update' and sp[:3]==['.update',state['work'],'restore'] and tp==[sp[3]] or
-               len(sp)==2 and sp[0]=='.update' and sp[1] in
-               ('backup','stage','transaction.json','transaction.tmp','lock','accepted.json') and
-               tp==['.update',state['work'],'evidence',sp[1]])
-        if not valid or target.casefold() in seen or op.get('tree') is None:
-            raise ValueError('Unsafe recovery operation')
-        seen.add(target.casefold())
-        for path in (root/source,root/target):
-            if not path.resolve().is_relative_to(root):raise ValueError('Recovery path escapes installation')
-            # Check every existing ancestor before creating destination parents.
-            for parent in (path,*path.parents):
-                if parent==root.parent:break
-                if parent.is_symlink() or (parent.exists() and getattr(parent.lstat(),'st_file_attributes',0)&1024):
-                    raise ValueError('Linked recovery operation')
-    return work
+def installed_version(root):
+    root=managed_root(root)
+    app=root/'DKB_Auto' if bundled(root) else root
+    try:
+        version=json.loads((app/'runtime/products/DKB.json').read_bytes())['app_version']
+        version_key(version)
+        return version
+    except (OSError,ValueError,KeyError,TypeError):return installed_manifest(root).get('app_version') or '0.0.0'
 
 
 @contextmanager
-def _recovery_guard(root):
-    for path in (root,*root.parents,root/'.update'):
-        if path.is_symlink() or (path.exists() and getattr(path.lstat(),'st_file_attributes',0)&1024):
-            raise ValueError('Linked recovery root')
-    if not (root/'.update').is_dir():raise ValueError('No update workspace')
+def mutex(name,wait=0):
+    """Own a named object; ownership disappears with the process, unlike a file."""
+    if os.name!='nt':
+        yield True;return
     k=ctypes.WinDLL('kernel32',use_last_error=True)
-    k.CreateMutexW.argtypes=[ctypes.c_void_p,wintypes.BOOL,wintypes.LPCWSTR]
-    k.CreateMutexW.restype=wintypes.HANDLE
+    k.CreateMutexW.argtypes=[ctypes.c_void_p,wintypes.BOOL,wintypes.LPCWSTR];k.CreateMutexW.restype=wintypes.HANDLE
     k.CloseHandle.argtypes=[wintypes.HANDLE]
-    name=hashlib.sha256(str(root).casefold().encode('utf-8')).hexdigest()
-    ctypes.set_last_error(0)
-    handle=k.CreateMutexW(None,False,'Local\\DKB_Explicit_Recovery_'+name)
-    if not handle:raise ctypes.WinError(ctypes.get_last_error())
-    try:
-        if ctypes.get_last_error()==183:raise RuntimeError('Another recovery owns the workspace')
-        yield
+    end=time.monotonic()+wait
+    while True:
+        ctypes.set_last_error(0)
+        handle=k.CreateMutexW(None,False,name)
+        if not handle:raise ctypes.WinError(ctypes.get_last_error())
+        if ctypes.get_last_error()!=183:break
+        k.CloseHandle(handle)
+        if time.monotonic()>=end:
+            yield False;return
+        time.sleep(.2)
+    try:yield True
     finally:k.CloseHandle(handle)
 
 
-def recover_interrupted(install):
-    root=Path(install).absolute()
-    with _recovery_guard(root):return _recover_interrupted_locked(root)
+@contextmanager
+def app_closed(install, identity_root=None, wait=0):
+    """Own the same named object as the existing runtime while swapping files."""
+    root=Path(identity_root) if identity_root is not None else managed_root(install)
+    app=root/'DKB_Auto' if bundled(root) else root
+    app_id='DKB'
+    try:
+        product=json.loads((app/'runtime/products/DKB.json').read_text(encoding='utf-8'))
+        if not isinstance(product,dict) or not product.get('product_code'):product={}
+        if product.get('product_code','DKB')!='DKB':raise ValueError('This updater only manages its configured DKB project')
+        app_id=product.get('app_id') or app_id
+    except (OSError,json.JSONDecodeError):pass  # Damaged install: the published identity is fixed.
+    with mutex('Local\\BIOL_Project_Runtime_SingleInstance_'+app_id,wait) as owned:
+        if not owned:raise RuntimeError('Project is running; close it before updating')
+        yield
 
 
-def _recover_interrupted_locked(install):
-    """Explicit bundle recovery only. Never invoked by normal apply/prepare."""
-    root=Path(install).absolute()
-    recovery_idle(root)
-    state=_recovery_preflight(root)
-    work=_recovery_validate(root,state)
-    # Identity is taken from the verified original copy, even when install is split.
-    identity=work/'identity'
-    manifest=_recovery_manifest(identity)
-    if state['manifest']!=manifest:raise ValueError('Recovery identity/plan mismatch')
-    product_path='DKB_Auto/runtime/products/DKB.json'
-    if product_path not in manifest['files'] or digest(identity/product_path)!=manifest['files'][product_path]:
-        raise ValueError('Cannot establish verified application identity')
-    with app_closed(root,identity_root=identity):
-        while state['next']<len(state['operations']):
-            op=state['operations'][state['next']];source=root/op['source'];target=root/op['target']
-            src=_recovery_tree(source);dst=_recovery_tree(target)
-            if src==op['tree'] and dst is None:
-                target.parent.mkdir(parents=True,exist_ok=True)
-                os.replace(source,target)
-            elif src is not None or dst!=op['tree']:
-                raise ValueError('Recovery files changed/conflict; preserved: '+op['source'])
-            state['next']+=1;_recovery_write(root/'.update/recovery.json',state)
-        if _recovery_manifest(root)!=manifest:raise ValueError('Restored manifest mismatch')
-        for name,sha in manifest['files'].items():
-            if not user_file(name) and digest(safe(root,name))!=sha:raise ValueError('Restored file mismatch: '+name)
-        state['complete']=True;_recovery_write(root/'.update/recovery.json',state)
-    return 'Previous installation verified and restored; replaced files and evidence retained at '+str(work)
+# ---------------------------------------------------------------- installation
+
+def workspace(root):
+    home=Path(root)/'.update'
+    if linked(home):raise ValueError('Linked update workspace unsupported')
+    home.mkdir(exist_ok=True)
+    return home
+
+
+def write_json(path,value):
+    temp=path.with_suffix('.tmp')
+    with temp.open('w',encoding='utf-8') as stream:
+        json.dump(value,stream,ensure_ascii=False);stream.flush();os.fsync(stream.fileno())
+    os.replace(temp,path)
+
+
+def remove(path):
+    """Best effort: a leftover that cannot be deleted now is retried next time."""
+    def writable(function,name,_):
+        try:os.chmod(name,stat.S_IWRITE);function(name)
+        except OSError:pass
+    try:
+        if path.is_dir() and not linked(path):shutil.rmtree(path,onerror=writable)
+        elif os.path.lexists(path) and not linked(path):
+            try:path.unlink()
+            except PermissionError:os.chmod(path,stat.S_IWRITE);path.unlink()
+    except OSError:pass
+
+
+def unlocked(operation,budget=None):
+    """Antivirus, sync and indexing hold files briefly; wait instead of failing.
+
+    One budget is shared by a whole installation so many locked files cannot
+    multiply the wait.
+    """
+    budget=[LOCK_WAIT] if budget is None else budget;delay=.1
+    while True:
+        try:return operation()
+        except PermissionError:
+            if budget[0]<=0:raise
+            if delay==.1:report_progress('파일 사용 중 · 해제 대기')
+            time.sleep(delay);budget[0]-=delay;delay=min(1,delay*2)
+
+
+def replace_file(source,target,saved):
+    """Replace atomically; a loaded EXE/DLL cannot be, so rename it aside."""
+    if os.path.lexists(target):
+        aside=saved
+        try:os.link(target,saved)
+        except OSError:pass  # No hard links here: keep the old file by renaming it.
+        else:
+            try:os.replace(source,target);return
+            except PermissionError:aside=saved.with_suffix('.busy')
+        if os.path.lexists(aside):aside=aside.with_suffix('.'+uuid.uuid4().hex[:8])
+        try:os.replace(target,aside)
+        except OSError:
+            if aside!=saved:remove(saved)
+            raise
+        try:os.replace(source,target);return
+        except BaseException:
+            os.replace(aside,target)
+            if aside!=saved:remove(saved)
+            raise
+    os.replace(source,target)
+
+
+def apply(install, archive, expected_sha256):
+    root=managed_root(install)
+    with update_request(root,'apply',1800,wait=30):
+        return _apply(root,Path(archive).resolve(),expected_sha256)
+
+
+def _apply(root,archive,expected_sha256):
+    home=workspace(root)
+    report_progress('다운로드 파일 검증 중...')
+    if digest(archive)!=expected_sha256:raise ValueError('ZIP SHA256 mismatch; installation unchanged')
+    with zipfile.ZipFile(archive) as source:
+        data=source.read(BUNDLE_MANIFEST);new=bundle_manifest(data);files=new['files']
+        current=installed_version(root);target=new['app_version']
+        if source.comment:
+            guard=json.loads(source.comment)
+            if (guard['target']!=target or guard['manifest']!=hashlib.sha256(data).hexdigest()
+                    or guard['channel']!=update_source(root)['channel']):
+                raise ValueError('Update channel or target changed')
+            if target==current and not guard['repair'] and matches(root/BUNDLE_MANIFEST,guard['manifest']):
+                return 'Already current: '+target
+            if guard['base']!=current:raise ValueError('Installed version changed; check again')
+        if re.match(r'^v?\d',str(current)) and version_key(target)<version_key(current):
+            raise ValueError('Refusing version downgrade')
+    salvage(root)
+    old=installed_manifest(root)
+    if old.get('contract')!=BUNDLE_CONTRACT:raise ValueError('Bundled installation required')
+    # Keep the previous recovery files until a complete replacement plan exists.
+    work=home/('work-'+uuid.uuid4().hex[:8]);work.mkdir()
+    committed=keep=False
+    try:
+        with zipfile.ZipFile(archive) as z:
+            names=z.namelist()
+            if len({n.casefold() for n in names})!=len(names):raise ValueError('Duplicate ZIP paths')
+            # A Full archive carries an empty license placeholder: never write it.
+            listed=[n for n in names if n!=BUNDLE_MANIFEST and not user_file(n)]
+            unknown=[n for n in listed if n not in files]
+            if unknown:raise ValueError('Unlisted ZIP file: '+unknown[0])
+            for name in set(files)-set(listed):
+                if not safe(root,name).is_file() or (old['files'].get(name)!=files[name] and not matches(safe(root,name),files[name])):
+                    raise ValueError('Verified replacement missing: '+name)
+            needed=sum(z.getinfo(n).file_size for n in listed)+64*1024*1024
+            if shutil.disk_usage(root).free<needed:
+                raise OSError(errno.ENOSPC,'Not enough disk space: %d MB required'%(needed//1048576+1))
+            report_progress('변경 파일 준비 중...')
+            plan=[]
+            for name in sorted(listed):
+                h=hashlib.sha256();staged=work/('%05d.new'%len(plan))
+                with z.open(name) as source,staged.open('wb') as output:
+                    for block in iter(lambda:source.read(1048576),b''):h.update(block);output.write(block)
+                if h.hexdigest()!=files[name]:raise ValueError('File SHA256 mismatch: '+name)
+                plan.append([name,files[name]])
+            # The manifest goes last: it only ever describes replaced files.
+            (work/('%05d.new'%len(plan))).write_bytes(data)
+            plan.append([BUNDLE_MANIFEST,hashlib.sha256(data).hexdigest()])
+        present={n.casefold() for n in files}
+        removed=[n for n in old['files'] if n.casefold() not in present and not user_file(n)]
+        created=[n for n,_ in plan if not os.path.lexists(target_path(root,n))]
+        report_progress('설치본 교체 중...')
+        write_json(home/JOURNAL,dict(work=work.name,version=target,files=plan,created=created,removed=removed))
+        done=[];budget=[LOCK_WAIT]
+        try:
+            for index,(name,sha) in enumerate(plan):
+                if name==BUNDLE_MANIFEST:_retire(root,work,removed,budget)
+                done.append((index,name))
+                try:_install(root,work,index,name,sha,budget)
+                except OSError as exc:
+                    exc.update_file=name
+                    raise
+        except BaseException:
+            # Keep journal and files if anything is still held: launch resumes it.
+            keep=True
+            keep=not _rollback(root,work,done,set(created),removed)
+            if not keep:remove(home/JOURNAL)
+            raise
+        committed=True
+        remove(home/JOURNAL)
+        log_update(root,'교체 완료 · 버전=%s 파일=%d 삭제=%d'%(new.get('app_version'),len(plan),len(removed)))
+        return 'Applied and verified: '+str(new.get('app_version'))
+    finally:
+        # A process that dies above leaves journal + staged files for resume().
+        if not keep:remove(work)
+        if committed:
+            for name in ('lock','cache'):remove(home/name)
+            for stale in home.glob('work-*'):remove(stale)
+
+
+def _install(root,work,index,name,sha,budget=None):
+    target=root/BUNDLE_MANIFEST if name==BUNDLE_MANIFEST else target_path(root,name)
+    if matches(target,sha):return
+    target.parent.mkdir(parents=True,exist_ok=True)
+    unlocked(lambda:replace_file(work/('%05d.new'%index),target,work/('%05d.old'%index)),budget)
+    if not matches(target,sha):raise OSError(errno.EIO,'File changed right after installation')
+
+
+def _retire(root,work,removed,budget):
+    # Move only obsolete managed files. A restart can repeat this operation.
+    for index,name in enumerate(removed):
+        if user_file(name) or name==BUNDLE_MANIFEST:raise ValueError('Invalid removal')
+        path=target_path(root,name);saved=work/('%05d.del'%index)
+        if saved.exists() or not path.is_file() or linked(path):continue
+        unlocked(lambda:os.replace(path,saved),budget)
+
+
+def _rollback(root,work,done,created,removed):
+    ok=True
+    for index,name in reversed(done):
+        if not _restore(root,work,index,name,name in created):ok=False
+    for index,name in enumerate(removed):
+        if user_file(name) or name==BUNDLE_MANIFEST:raise ValueError('Invalid removal')
+        path=target_path(root,name);saved=work/('%05d.del'%index)
+        if saved.exists():
+            if os.path.lexists(path):ok=False;continue
+            try:unlocked(lambda:os.replace(saved,path))
+            except OSError:ok=False
+    return ok
+
+
+def _restore(root,work,index,name,created=False):
+    """Undo one replacement, keeping the new file so it can still be resumed."""
+    target=target_path(root,name);staged,saved=work/('%05d.new'%index),work/('%05d.old'%index)
+    try:
+        if created and not saved.exists() and not staged.exists() and target.is_file():
+            unlocked(lambda:os.replace(target,staged))
+            return True
+        # Without an old copy the file was untouched or is new: nothing to undo.
+        if not saved.exists() or staged.exists() and target.exists():return True
+        if target.exists():unlocked(lambda:os.replace(target,staged))
+        unlocked(lambda:os.replace(saved,target))
+        return True
+    except OSError as exc:
+        log_update(root,'이전 파일 복원 실패 · '+name+' · '+type(exc).__name__);return False
+
+
+def resume(install):
+    """Finish a replacement whose process died. Safe to call at every launch."""
+    root=managed_root(install);home=root/'.update'
+    if not (home/JOURNAL).is_file() or linked(home):return False
+    with mutex(request_mutex(root),180) as owned:
+        # A live installer owns this mutex; wait for it and re-read its result.
+        if not owned:raise RuntimeError('Update is still being installed')
+        if not (home/JOURNAL).is_file():return False
+        try:
+            value=json.loads((home/JOURNAL).read_text(encoding='utf-8'))
+            if not re.fullmatch('work-[0-9a-f]{8}',str(value['work'])):raise ValueError('Invalid journal')
+            work=home/value['work'];plan=[(name,sha) for name,sha in value['files']]
+            if linked(work):raise ValueError('Linked update workspace unsupported')
+            created=set(value.get('created',()));removed=value.get('removed',());unavailable=[]
+            if not plan or plan[-1][0]!=BUNDLE_MANIFEST or not created.issubset(n for n,_ in plan):
+                raise ValueError('Invalid recovery plan')
+            if removed:
+                # Never use a journal alone as authority to remove unrelated files.
+                if matches(root/BUNDLE_MANIFEST,plan[-1][1]):
+                    removed=()  # The manifest was installed after all retirements.
+                else:
+                    old_files=installed_manifest(root)['files']
+                    if any(n not in old_files for n in removed):raise ValueError('Unknown obsolete file')
+            for index,(name,sha) in enumerate(plan):
+                if user_file(name):raise ValueError('User files cannot be updated or deleted')
+                target=root/BUNDLE_MANIFEST if name==BUNDLE_MANIFEST else target_path(root,name)
+                if not matches(target,sha) and not matches(work/('%05d.new'%index),sha):unavailable.append(name)
+            if unavailable:
+                # Cannot go forward: return to the version that was replaced.
+                if not _rollback(root,work,[(i,n) for i,(n,_) in enumerate(plan)],created,removed):
+                    raise RuntimeError('Incomplete rollback; recovery files retained')
+                raise ValueError('Staged file unavailable: '+unavailable[0])
+            budget=[LOCK_WAIT]
+            for index,(name,sha) in enumerate(plan):
+                try:
+                    if name==BUNDLE_MANIFEST:_retire(root,work,removed,budget)
+                    _install(root,work,index,name,sha,budget)
+                except OSError as exc:
+                    # Still held by another program: the next launch continues here,
+                    # and a new update may replace this journal at any time.
+                    log_update(root,'중단된 업데이트 이어하기 보류 · '+name+' · '+failure_reason(exc));return False
+        except (OSError,ValueError,KeyError,TypeError) as exc:
+            # Keep nothing that could block: the next update compares real bytes.
+            log_update(root,'중단된 업데이트 이어하기 실패 · '+type(exc).__name__+' '+str(getattr(exc,'strerror',None) or exc)[:200])
+            remove(home/JOURNAL);return False
+        remove(home/JOURNAL);remove(work);remove(home/'cache')
+        log_update(root,'중단된 업데이트 이어서 완료 · 버전='+str(value.get('version')))
+        return True
+
+
+def _preserve_users(root,source):
+    """Rescue missing user files before retiring a legacy backup or stage."""
+    app=source/'DKB_Auto'
+    if linked(source):raise ValueError('Linked backup unsupported')
+    if not app.is_dir():return
+    if linked(app):raise ValueError('Linked user folder')
+    def fail(exc):raise exc
+    for folder,folders,names in os.walk(app,onerror=fail):
+        for leaf in folders:
+            if linked(Path(folder,leaf)):raise ValueError('Linked backup folder')
+        for leaf in names:
+            path=Path(folder,leaf);name=path.relative_to(source).as_posix()
+            if not user_file(name) or '__pycache__' in path.relative_to(source).parts:continue
+            target=target_path(root,name)
+            if os.path.lexists(target):continue
+            if linked(path):raise ValueError('Linked user file')
+            target.parent.mkdir(parents=True,exist_ok=True)
+            temp=target.with_name('.restore-'+uuid.uuid4().hex)
+            try:
+                shutil.copy2(path,temp)
+                # Windows rename refuses to overwrite newly saved settings.
+                try:os.rename(temp,target)
+                except FileExistsError:pass
+            finally:remove(temp)
+
+
+def salvage(install):
+    """Return files that only an interrupted older updater still holds.
+
+    Older versions moved whole folders between the installation, backup and
+    stage. Put back what is missing, then the normal comparison repairs the rest.
+    """
+    root=managed_root(install);home=workspace(root)
+    essential=('DKB_Auto','DKB_Auto_Updater','BIOL_Runtime','BIOL_Project_Base','DKB_Auto.exe',BUNDLE_MANIFEST)
+    interrupted=(any((home/n).exists() for n in ('transaction.json','transaction.tmp'))
+                 or any(not (root/n).exists() for n in essential))
+    if interrupted:
+        for source in (home/'backup',home/'stage'):
+            if not source.is_dir() or linked(source):continue
+            for child in list(source.iterdir()):
+                if not os.path.lexists(root/child.name) and not linked(child):
+                    unlocked(lambda:os.replace(child,root/child.name))
+                    log_update(root,'중단된 이전 업데이트에서 복원 · '+child.name)
+    for source in (home/'backup',home/'stage'):_preserve_users(root,source)
+    for name in ('transaction.json','transaction.tmp','lock','stage','unbacked-update.json','unbacked-update.tmp'):
+        remove(home/name)
+
+
+def accept(install):
+    """The new version is running: record it and drop everything it replaced."""
+    root=managed_root(install)
+    if not (root/BUNDLE_MANIFEST).is_file():return
+    home=workspace(root)
+    (home/'accepted.json').write_text(json.dumps({'manifest_sha256':digest(root/BUNDLE_MANIFEST)}),encoding='utf-8')
+    if (home/JOURNAL).exists():return
+    for source in (home/'backup',home/'stage'):_preserve_users(root,source)
+    history=home/'history'
+    if history.is_dir() and not linked(history):
+        for source in sorted(history.iterdir(),key=lambda p:p.stat().st_mtime,reverse=True):
+            if source.is_dir():_preserve_users(root,source)
+    for path in (home/'backup',history,home/'stage',home/'cache',*home.glob('work-*')):remove(path)
+
+
+def recover(install):
+    """Offline part of recovery; repair() also replaces damaged files."""
+    if resume(install):return 'Interrupted update completed'
+    salvage(install)
+    return 'Interrupted update files returned to the installation'
 
 
 def finish(install):
-    """Discard the retained previous version only after explicit acceptance."""
-    install = managed_root(install)
-    backup,stage,lock=workspace(install)
-    if lock.exists() or stage.exists() or (backup.parent/'transaction.json').exists():
-        raise RuntimeError('Updater is running or interrupted; inspect before finishing')
-    verify_installed(install)
-    if (backup.parent/UNBACKED_MARKER).exists():
-        return 'Update accepted without local rollback; older backup preserved'
-    if backup.exists(): shutil.rmtree(backup)
-    return 'Update accepted; backup removed'
+    accept(install)
+    return 'Update accepted; leftovers removed'
 
+
+def repair(install):
+    """Make an installation equal to the latest release, whatever state it is in."""
+    root=Path(install).resolve()
+    if (root/'DKB_Auto').is_dir() and not (root/'DKB_Auto/.git').exists():(root/'.update').mkdir(exist_ok=True)
+    root=managed_root(root)
+    if not bundled(root):raise ValueError('DKB installation not found')
+    recover(root)
+    prepared=prepare_update(root,repair=True)
+    try:return apply(root,prepared['archive'],prepared['sha256'])
+    finally:shutil.rmtree(prepared['download_dir'],ignore_errors=True)
+
+
+# ------------------------------------------------------------------- transport
 
 _cancel_event = None
 _ssl_context = None
@@ -784,10 +571,9 @@ def update_ssl_context():
         context=ssl.create_default_context()
         try:
             import certifi
-        except ImportError:
-            pass  # Standalone use retains the existing verified OS trust path.
-        else:
             context.load_verify_locations(cafile=certifi.where())
+        except (ImportError,OSError):
+            pass  # The verified OS trust store alone is still sufficient.
         _ssl_context=context
     return _ssl_context
 
@@ -802,6 +588,7 @@ _candidate=types.ModuleType('_biol_dkb_update_transport_v1')
 _candidate.lock=threading.RLock();_candidate.cache=OrderedDict();_candidate.inflight={};_candidate.cooldown={};_candidate.jobs=set()
 _shared=sys.modules.setdefault('_biol_dkb_update_transport_v1',_candidate)
 _request_local=threading.local()
+ATTEMPTS=6
 
 
 class UpdateDeferred(RuntimeError):
@@ -823,129 +610,196 @@ def request_budget(seconds,stage):
         _request_local.deadline=previous;_request_local.stage=prior_stage
 
 
+def remaining():
+    end=getattr(_request_local,'deadline',None)
+    return None if end is None else end-time.monotonic()
+
+
 def network_timeout():
     base=15 if _cancel_event is not None else 60
-    end=getattr(_request_local,'deadline',None)
-    if end is None:return base
-    remaining=end-time.monotonic()
-    if remaining<=0:raise UpdateDeferred(getattr(_request_local,'stage',None) or 'network','deadline')
-    return max(.05,min(base,remaining))
+    left=remaining()
+    if left is None:return base
+    if left<=0:raise UpdateDeferred(getattr(_request_local,'stage',None) or 'network','deadline')
+    return max(.05,min(base,left))
+
+
+def request_mutex(root):
+    return 'Local\\DKB_Update_Request_'+hashlib.sha256(str(root).casefold().encode()).hexdigest()
+
+
+def failure_reason(exc):
+    cause=getattr(exc,'reason',None) if isinstance(exc,urllib.error.URLError) else exc
+    if isinstance(exc,UpdateDeferred):return exc.reason
+    if isinstance(exc,urllib.error.HTTPError):return 'http_'+str(exc.code)
+    if isinstance(exc,InterruptedError):return 'cancelled'
+    if isinstance(cause,TimeoutError):return 'timeout'
+    if isinstance(cause,ssl.SSLError):return 'tls'
+    if isinstance(exc,(ConnectionError,http.client.HTTPException,urllib.error.URLError)):return 'connection'
+    if isinstance(exc,ValueError):return 'validation'
+    if isinstance(exc,PermissionError):return 'file_locked'
+    if isinstance(exc,OSError) and exc.errno==errno.ENOSPC:return 'disk_full'
+    return type(exc).__name__
+
+
+STAGES={'check':'업데이트 확인','repair':'복구','prepare':'업데이트 준비','apply':'파일 교체','discovery':'최신 버전 조회','index':'최신 버전 조회',
+    'metadata':'업데이트 정보 다운로드','history':'이전 버전 정보 다운로드','archive':'업데이트 파일 다운로드',
+    'archive_range':'복구 파일 다운로드','network':'서버 연결','handoff':'업데이트 인계','exit':'프로그램 종료','approval':'서버 승인','restart':'프로그램 재시작'}
+REASONS={'busy':'다른 업데이트 작업 진행 중','deadline':'제한 시간 초과','server_cooldown':'서버 요청 제한 대기','timeout':'서버 응답 시간 초과',
+    'connection':'인터넷 연결 실패','tls':'보안 연결(HTTPS) 실패','cancelled':'취소됨','validation':'파일 검증 실패',
+    'file_locked':'다른 프로그램이 파일 사용 중이거나 쓰기 권한 없음','disk_full':'디스크 공간 부족'}
+
+
+def failure_details(exc,stage,**extra):
+    """Everything support needs, and never a URL, key, token or home folder."""
+    # vars(): HTTPError without a body raises KeyError for unknown attributes.
+    phase=getattr(_request_local,'network_stage',None) or vars(exc).get('stage') or stage
+    detail=str(exc) if isinstance(exc,(ValueError,RuntimeError)) else str(getattr(exc,'strerror',None) or getattr(exc,'reason','') or '')
+    detail=re.sub(r'https?://\S+|[A-Za-z]:\\\S+','[생략]',detail)
+    result=dict(stage=phase,reason=failure_reason(exc),error=type(exc).__name__,detail=detail[:200],
+        http=exc.code if isinstance(exc,urllib.error.HTTPError) else None,winerror=getattr(exc,'winerror',None),
+        file=vars(exc).get('update_file'),retries=getattr(_request_local,'retries',0),
+        **{k:v for k,v in getattr(_request_local,'versions',{}).items()})
+    result.update(extra)
+    return {k:v for k,v in result.items() if v not in (None,'')}
+
+
+def describe_failure(value):
+    """One short Korean line for the log, the user and Manager's status text."""
+    reason=str(value.get('reason',''))
+    text=STAGES.get(value.get('stage'),'업데이트')+' 실패 · '+(REASONS.get(reason) or ('서버 오류 HTTP '+reason[5:] if reason.startswith('http_') else value.get('detail') or reason))
+    if value.get('file'):text+=' · '+str(value['file']).rsplit('/',1)[-1]
+    if value.get('retries'):text+=' · 재시도 %d회'%value['retries']
+    return text[:140]
+
+
+def attach_failure(exc,stage,root=None):
+    """Diagnostic understood by the server plus the full local record, once."""
+    if 'update_failure' in vars(exc):return
+    details=failure_details(exc,stage);exc.update_failure=details
+    reason=details['reason'];wait=vars(exc).get('wait_seconds',0)
+    if isinstance(exc,urllib.error.HTTPError):
+        with _shared.lock:wait=max(wait,_shared.cooldown.get(urllib.parse.urlsplit(exc.filename or '').netloc,0)-time.monotonic())
+    exc.update_diagnostic=dict(protocol=1,stage=details['stage'],reason=reason,
+        temporary=reason in ('busy','deadline','server_cooldown','timeout','connection','http_408','http_429','http_500','http_502','http_503','http_504') or reason=='http_403' and wait>0,
+        retry_after_seconds=max(0,math.ceil(wait)))
+    logging.getLogger('project_gui.DKB').warning('업데이트 분석 · 작업=%s 단계=%s 원인=%s 재시도=%s',stage,details['stage'],reason,details['retries'],extra={'gui_suppress':True})
+    if root is not None and reason!='cancelled':log_update(root,'실패 기록 '+json.dumps(details,ensure_ascii=False))
 
 
 @contextmanager
-def update_request(install,stage,seconds):
-    root=managed_root(install).resolve();key=str(root).casefold()
+def update_request(install,stage,seconds,wait=0):
+    root=managed_root(install);key=str(root).casefold()
     prior_root=getattr(_request_local,'root',None)
-    nested=prior_root==key
-    if nested:
+    if prior_root==key:
         with request_budget(seconds,stage):yield
         return
-    with _shared.lock:
-        if key in _shared.jobs:raise UpdateDeferred(stage,'busy')
-        _shared.jobs.add(key)
-    handle=None
+    registered=False;end=time.monotonic()+wait
+    _request_local.network_stage=None;_request_local.retries=0;_request_local.versions={}
     try:
-        if os.name=='nt':
-            k=ctypes.WinDLL('kernel32',use_last_error=True)
-            k.CreateMutexW.argtypes=[ctypes.c_void_p,wintypes.BOOL,wintypes.LPCWSTR];k.CreateMutexW.restype=wintypes.HANDLE
-            k.CloseHandle.argtypes=[wintypes.HANDLE]
-            ctypes.set_last_error(0)
-            handle=k.CreateMutexW(None,False,'Local\\DKB_Update_Request_'+hashlib.sha256(key.encode()).hexdigest())
-            if not handle:raise ctypes.WinError(ctypes.get_last_error())
-            if ctypes.get_last_error()==183:raise UpdateDeferred(stage,'busy')
-        _request_local.root=key
-        with request_budget(seconds,stage):yield
+        while not registered:
+            with _shared.lock:
+                if key not in _shared.jobs:_shared.jobs.add(key);registered=True
+            if not registered:
+                if time.monotonic()>=end:raise UpdateDeferred(stage,'busy')
+                time.sleep(.2)
+        with mutex(request_mutex(root),max(0,end-time.monotonic())) as owned:
+            if not owned:raise UpdateDeferred(stage,'busy')
+            _request_local.root=key
+            with request_budget(seconds,stage):yield
     except Exception as exc:
-        reason=(exc.reason if isinstance(exc,UpdateDeferred) else
-                'http_'+str(exc.code) if isinstance(exc,urllib.error.HTTPError) else
-                'cancelled' if isinstance(exc,InterruptedError) else
-                'timeout' if isinstance(exc,TimeoutError) or isinstance(getattr(exc,'reason',None),TimeoutError) else
-                'tls' if isinstance(getattr(exc,'reason',exc),ssl.SSLError) else
-                'connection' if isinstance(exc,(ConnectionError,http.client.IncompleteRead,urllib.error.URLError)) else
-                'validation' if isinstance(exc,ValueError) else type(exc).__name__)
-        phase=getattr(_request_local,'network_stage',None) or stage
-        wait=vars(exc).get('wait_seconds',0)
-        if isinstance(exc,urllib.error.HTTPError):
-            with _shared.lock:wait=max(wait,_shared.cooldown.get(urllib.parse.urlsplit(exc.filename).netloc,0)-time.monotonic())
-        exc.update_diagnostic=dict(protocol=1,stage=phase,reason=reason,
-            temporary=reason in ('busy','deadline','server_cooldown','timeout','connection') or reason in ('http_408','http_429','http_500','http_502','http_503','http_504') or reason=='http_403' and wait>0,
-            retry_after_seconds=max(0,math.ceil(wait)))
-        logging.getLogger('project_gui.DKB').warning('업데이트 분석 · 작업=%s 단계=%s 원인=%s',stage,phase,reason,extra={'gui_suppress':True})
+        attach_failure(exc,stage,root if stage!='check' else None)
         raise
     finally:
         _request_local.root=prior_root;_request_local.network_stage=None
-        if handle is not None:k.CloseHandle(handle)
-        with _shared.lock:_shared.jobs.discard(key)
+        if registered:
+            with _shared.lock:_shared.jobs.discard(key)
 
 
 def download_checkpoint():
     if _cancel_event is not None and _cancel_event.is_set():
         raise InterruptedError('Update download cancelled')
-    end=getattr(_request_local,'deadline',None)
-    if end is not None and time.monotonic()>=end:raise UpdateDeferred(getattr(_request_local,'stage',None) or 'network','deadline')
+    left=remaining()
+    if left is not None and left<=0:raise UpdateDeferred(getattr(_request_local,'stage',None) or 'network','deadline')
+
+
+def pause(seconds):
+    if _cancel_event is not None:
+        if _cancel_event.wait(seconds):download_checkpoint()
+    else:time.sleep(seconds)
 
 
 def transport_checkpoint(url):
+    """Honor a known server cooldown: wait when it fits, else report it."""
     download_checkpoint()
     with _shared.lock:wait=_shared.cooldown.get(urllib.parse.urlsplit(url).netloc,0)-time.monotonic()
-    if wait>0:raise UpdateDeferred(getattr(_request_local,'stage',None) or 'network','server_cooldown',wait)
+    if wait<=0:return
+    left=remaining()
+    if left is None or wait>=left:
+        raise UpdateDeferred(getattr(_request_local,'stage',None) or 'network','server_cooldown',wait)
+    report_progress('업데이트 서버 요청 제한 · 자동 대기')
+    pause(wait);download_checkpoint()
+
+
+def server_delay(exc):
+    """Seconds the server asked for, or None when it gave no instruction."""
+    headers=exc.headers or {};value=headers.get('Retry-After')
+    try:
+        if value is not None:
+            try:return max(0,float(value))
+            except ValueError:return max(0,parsedate_to_datetime(value).timestamp()-time.time())
+        if headers.get('X-RateLimit-Remaining')=='0':
+            return max(0,float(headers['X-RateLimit-Reset'])-time.time())
+    except (ValueError,TypeError,KeyError,OverflowError):pass
+    return None
 
 
 def retry_download(operation,*,index_swap=False,source_url=None):
-    """Bound retries for transient transport failures; never weaken validation."""
-    for attempt in range(3):
+    """Bounded retries for anything temporary; validation is never retried here."""
+    attempt=waits=0
+    while True:
         download_checkpoint()
         try:return operation()
-        except (TimeoutError,ConnectionError,http.client.IncompleteRead,urllib.error.URLError) as exc:
+        except InterruptedError:raise
+        except (OSError,http.client.HTTPException) as exc:
+            # Cancellation wins; an expired deadline must not hide this failure.
             if _cancel_event is not None and _cancel_event.is_set():download_checkpoint()
-            headers=(getattr(exc,'headers',None) or {})
-            limited=isinstance(exc,urllib.error.HTTPError) and exc.code==403 and (
-                headers.get('Retry-After') is not None or headers.get('X-RateLimit-Remaining')=='0')
-            transient=(isinstance(exc,(TimeoutError,ConnectionError,http.client.IncompleteRead))
-                or (isinstance(exc,urllib.error.HTTPError) and (exc.code in (408,429,500,502,503,504) or index_swap and exc.code==404))
-                or limited or isinstance(getattr(exc,'reason',None),(TimeoutError,ConnectionError)))
-            if not transient:raise
-            delay=2**attempt
-            server_wait_required=False
+            cause=getattr(exc,'reason',exc)
+            asked=None
             if isinstance(exc,urllib.error.HTTPError):
-                retry_after=headers.get('Retry-After')
-                try:
-                    if retry_after is not None:
-                        try:server_wait=float(retry_after)
-                        except ValueError:server_wait=parsedate_to_datetime(retry_after).timestamp()-time.time()
-                        delay=max(delay,server_wait)
-                    elif headers.get('X-RateLimit-Remaining')=='0':
-                        delay=max(delay,float(headers['X-RateLimit-Reset'])-time.time())
-                    elif exc.code==429:delay=max(delay,60)
-                except (ValueError,TypeError,KeyError,OverflowError):raise exc
-                # A long cooldown cannot fit the command lease. Never shorten
-                # it or spin requests before the server allows another attempt.
-                server_wait_required=limited or exc.code in (429,503) or retry_after is not None
-                if server_wait_required and getattr(_request_local,'root',None) is not None:
-                    origins={urllib.parse.urlsplit(exc.filename).netloc}
-                    if source_url:origins.add(urllib.parse.urlsplit(source_url).netloc)
-                    with _shared.lock:
-                        for origin in origins:
-                            _shared.cooldown[origin]=max(_shared.cooldown.get(origin,0),time.monotonic()+delay)
-                if delay>60:raise
-                if exc.fp is not None:exc.close()
-            if attempt==2:raise
-            delay+=random.uniform(0,min(2,delay))
-            end=getattr(_request_local,'deadline',None)
-            if end is not None and delay>=end-time.monotonic():
-                if server_wait_required:
+                asked=server_delay(exc)
+                if not (exc.code in (408,429,500,502,503,504) or index_swap and exc.code==404
+                        or exc.code==403 and asked is not None):raise
+                if exc.code==429 and asked is None:asked=60
+            elif isinstance(cause,ssl.SSLCertVerificationError):raise
+            delay=max(min(30,2**(attempt+waits)),asked or 0)
+            if asked is not None and getattr(_request_local,'root',None) is not None:
+                origins={urllib.parse.urlsplit(u).netloc for u in (exc.filename,source_url) if u}
+                with _shared.lock:
+                    for origin in origins:_shared.cooldown[origin]=max(_shared.cooldown.get(origin,0),time.monotonic()+delay)
+            # Waiting as long as the server asked is not a failed attempt, but it
+            # is bounded as well.
+            if asked and waits<ATTEMPTS:waits+=1
+            else:attempt+=1
+            if attempt==ATTEMPTS:raise
+            left=remaining()
+            if (left is not None and delay>=left) or (left is None and delay>60):
+                if asked is not None and left is not None and delay<=60:
                     raise UpdateDeferred(getattr(_request_local,'stage',None) or 'network','server_cooldown',delay) from exc
                 raise
-            report_progress('업데이트 서버 응답 지연·연결 끊김 · 자동 재시도 '+str(attempt+2)+'/3')
-            if _cancel_event is not None:
-                if _cancel_event.wait(delay):download_checkpoint()
-            else:time.sleep(delay)
+            # Many PCs share one public IP: never let them all return together, and
+            # spread wider each time the limit is hit again.
+            jittered=delay+random.uniform(0,max(1,min(120,delay*(attempt+waits)/2)))
+            delay=jittered if left is None else min(jittered,max(delay,left-1))
+            if isinstance(exc,urllib.error.HTTPError) and exc.fp is not None:exc.close()
+            _request_local.retries=getattr(_request_local,'retries',0)+1
+            report_progress('업데이트 서버 응답 지연·연결 끊김 · 자동 재시도 '+str(attempt+waits)+'회')
+            pause(delay)
+            left=remaining()
             # A slow response or overslept retry must not hide the last I/O failure.
-            if end is not None and time.monotonic()>=end:raise
+            if left is not None and left<=0:raise
 
 
 def _download_uncached(url):
-    download_checkpoint()
     if urllib.parse.urlparse(url).scheme != 'https':
         raise ValueError('HTTPS download required')
     parsed=urllib.parse.urlsplit(url)
@@ -962,6 +816,7 @@ def _download_uncached(url):
             query=[(k,v) for k,v in urllib.parse.parse_qsl(parsed.query,keep_blank_values=True) if k!='_biol_index']
             query.append(('_biol_index',uuid.uuid4().hex))
             request_url=urllib.parse.urlunsplit(parsed._replace(query=urllib.parse.urlencode(query)))
+        if mutable_index or url==LATEST_RELEASE:
             headers.update({'Accept':'application/octet-stream','Cache-Control':'no-cache','Pragma':'no-cache'})
         req=urllib.request.Request(request_url,headers=headers)
         with urllib.request.urlopen(req, timeout=network_timeout(),context=update_ssl_context()) as response:
@@ -973,28 +828,32 @@ def _download_uncached(url):
                 chunk=response.read(65536)
                 if not chunk:break
                 chunks.append(chunk)
-            download_checkpoint()
-            return b''.join(chunks)
+            data=b''.join(chunks);length=(getattr(response,'headers',None) or {}).get('Content-Length')
+            if str(length or '').isdigit() and len(data)<int(length):raise http.client.IncompleteRead(data,int(length)-len(data))
+            return data
     return retry_download(request,index_swap=mutable_index,source_url=url)
 
 
 def download(url):
     parsed=urllib.parse.urlsplit(url)
     _request_local.network_stage=('index' if parsed.path.endswith('/DEV_index.json') else
+        'discovery' if url==LATEST_RELEASE else
         'archive' if parsed.path.endswith('.zip') else
         'history' if parsed.hostname=='api.github.com' else 'metadata')
     metadata=parsed.path.endswith('.json') or (parsed.hostname=='api.github.com' and '/releases' in parsed.path)
     if not metadata or getattr(_request_local,'root',None) is None:return _download_uncached(url)
-    ttl=3 if parsed.path.endswith('/DEV_index.json') else 120
-    key=url;owner=False
+    # Versioned assets are immutable and hash-checked by every caller.
+    ttl=(3 if parsed.path.endswith('/DEV_index.json') else 30 if url==LATEST_RELEASE else
+         1800 if '/releases/download/v' in parsed.path else 120)
+    owner=False
     while True:
         download_checkpoint()
         with _shared.lock:
-            entry=_shared.cache.get(key)
+            entry=_shared.cache.get(url)
             if entry and time.monotonic()-entry[0]<ttl:
-                _shared.cache.move_to_end(key);return entry[1]
-            event=_shared.inflight.get(key)
-            if event is None:event=_shared.inflight[key]=threading.Event();owner=True
+                _shared.cache.move_to_end(url);return entry[1]
+            event=_shared.inflight.get(url)
+            if event is None:event=_shared.inflight[url]=threading.Event();owner=True
         if owner:break
         event.wait(min(.1,network_timeout()))
     try:
@@ -1003,13 +862,25 @@ def download(url):
         except (ValueError,UnicodeError):valid_json=False
         if valid_json and len(data)<=16*1024*1024:
             with _shared.lock:
-                _shared.cache[key]=(time.monotonic(),data)
+                _shared.cache[url]=(time.monotonic(),data)
                 while len(_shared.cache)>32 or sum(len(v[1]) for v in _shared.cache.values())>16*1024*1024:
                     _shared.cache.popitem(last=False)
         return data
     finally:
         with _shared.lock:
-            _shared.inflight.pop(key,None);event.set()
+            _shared.inflight.pop(url,None);event.set()
+
+
+def download_verified(url,sha,message):
+    """A proxy can corrupt or truncate a transfer: fetch again before refusing."""
+    for attempt in range(3):
+        data=download(url)
+        if hashlib.sha256(data).hexdigest()==sha:return data
+        with _shared.lock:_shared.cache.pop(url,None)
+        if attempt<2:
+            _request_local.retries=getattr(_request_local,'retries',0)+1
+            report_progress('다운로드 파일 손상 · 다시 받는 중');pause(1+attempt)
+    raise ValueError(message)
 
 
 def version_key(value):
@@ -1021,21 +892,31 @@ def version_key(value):
 
 
 class RemoteDelta(io.RawIOBase):
-    """Read ZIP directory and selected entries; never download an entire Full."""
+    """Random access to a published ZIP; only the needed parts are transferred."""
+    BLOCK=64*1024
+    CHUNK=8*1024*1024
     def __init__(self,url):
         super().__init__()
         if urllib.parse.urlparse(url).scheme!='https':raise ValueError('HTTPS required')
-        self.url=url;self.position=0;self.length=None
+        self.url=url;self.resolved=None;self.position=0;self.length=None;self.buffer=(0,b'')
         self._range(0,0)
+        self._load(max(0,self.length-self.BLOCK),self.length)
 
     def _range(self,start,end):
-        download_checkpoint()
         _request_local.network_stage='archive_range'
-        req=urllib.request.Request(self.url,headers={'User-Agent':'BIOL-DKB-Updater/1.0',
-            'Range':f'bytes={start}-{end}','Accept-Encoding':'identity'})
         def request():
-            transport_checkpoint(self.url)
-            with urllib.request.urlopen(req,timeout=network_timeout(),context=update_ssl_context()) as response:
+            # Reuse the resolved storage address: every visit to the release page
+            # counts against the request limit shared by all PCs on one IP.
+            url=self.resolved or self.url
+            transport_checkpoint(url)
+            req=urllib.request.Request(url,headers={'User-Agent':'BIOL-DKB-Updater/1.0',
+                'Range':f'bytes={start}-{end}','Accept-Encoding':'identity'})
+            try:response=urllib.request.urlopen(req,timeout=network_timeout(),context=update_ssl_context())
+            except urllib.error.HTTPError as exc:
+                if self.resolved and exc.code in (400,401,403,404,410):
+                    self.resolved=None;raise ConnectionError('Storage address expired') from exc
+                raise
+            with response:
                 if urllib.parse.urlparse(response.url).scheme!='https':raise ValueError('Insecure redirect')
                 match=re.fullmatch(r'bytes (\d+)-(\d+)/(\d+)',response.headers.get('Content-Range',''))
                 if response.status!=206 or not match or (int(match[1]),int(match[2]))!=(start,end):
@@ -1046,9 +927,13 @@ class RemoteDelta(io.RawIOBase):
                 download_checkpoint()
                 if len(data)<end-start+1:raise http.client.IncompleteRead(data,end-start+1-len(data))
                 if len(data)>end-start+1:raise ValueError('Invalid delta range length')
-                self.length=length
+                self.length=length;self.resolved=response.url
                 return data
         return retry_download(request,source_url=self.url)
+
+    def _load(self,start,end):
+        end=min(end,self.length,start+self.CHUNK)
+        self.buffer=(start,self._range(start,end-1) if end>start else b'')
 
     def seekable(self):return True
     def readable(self):return True
@@ -1058,30 +943,22 @@ class RemoteDelta(io.RawIOBase):
         if position<0:raise ValueError('Negative ZIP offset')
         self.position=position;return position
     def read(self,size=-1):
-        if self.position>=self.length:return b''
-        end=self.length-1 if size<0 else min(self.length-1,self.position+size-1)
-        if end<self.position:return b''
-        data=self._range(self.position,end);self.position=end+1;return data
-
-
-def release_documents(release,cfg):
-    assets={a['name']:a['browser_download_url'] for a in release['assets']}
-    meta_data=(json.dumps(release['catalog_metadata']).encode() if 'catalog_metadata' in release else download(assets['release.json']));meta=json.loads(meta_data)
-    assets=public_assets(release,meta)
-    if (meta.get('contract'),meta.get('project'),meta.get('repository'),meta.get('tag'))!=(
-            'biol-project-update-v1',cfg['project'],cfg['repository'],release['tag_name']):
-        raise ValueError('Release identity mismatch')
-    if version_key(meta['version'])!=version_key(release['tag_name']):raise ValueError('Release version mismatch')
-    data=download(assets['package-manifest.json'])
-    verify_dev_documents(release,cfg,meta_data,data,meta)
-    if hashlib.sha256(data).hexdigest()!=meta['package_manifest_sha256']:raise ValueError('Release manifest SHA256 mismatch')
-    manifest=json.loads(data)
-    if manifest['project']!=cfg['project'] or manifest['runtime_version']!=meta['runtime_version']:
-        raise ValueError('Release manifest identity mismatch')
-    return meta,manifest,assets
+        end=self.length if size<0 else min(self.length,self.position+size)
+        parts=[]
+        while self.position<end:
+            start,data=self.buffer
+            if not start<=self.position<start+len(data):
+                self._load(self.position,max(end,self.position+self.BLOCK));continue
+            piece=data[self.position-start:end-start]
+            parts.append(piece);self.position+=len(piece)
+        return b''.join(parts)
 
 
 STABLE_REPOSITORY='stupid42sr-lang/DKB_Auto_Updater'
+LATEST_RELEASE='https://github.com/'+STABLE_REPOSITORY+'/releases/latest/download/release.json'
+# The release automation publishes a complete payload of every STABLE version
+# here for the online installer. Its files repair any installation.
+INSTALLER_PAYLOAD='https://github.com/'+STABLE_REPOSITORY+'/releases/download/installer-stable/DKB_Auto-%s.zip'
 # Existing DEV anchor verified as published/non-prerelease; publication still
 # checks it through the authenticated publisher. Avoid one anonymous API call
 # per PC to recheck this immutable, explicitly pinned release identity.
@@ -1124,29 +1001,22 @@ def _legacy_stable_history(cfg):
     return [r for r in releases if not r['draft'] and not r['prerelease']
             and re.fullmatch(r'v?\d+\.\d+\.\d+',r['tag_name'])]
 
+def public_release(tag,names=('release.json','package-manifest.json')):
+    if not re.fullmatch(r'v?\d+\.\d+\.\d+',str(tag)):raise ValueError('Invalid STABLE release tag')
+    base='https://github.com/'+STABLE_REPOSITORY+'/releases/download/'+tag+'/'
+    return dict(tag_name=tag,public_asset_base=base,assets=[dict(name=n,browser_download_url=base+n) for n in names])
+
 
 def stable_latest(cfg):
-    _request_local.network_stage='discovery'
-    base='https://github.com/'+cfg['repository']+'/releases/'
-    req=urllib.request.Request(base+'latest',method='HEAD',headers={'User-Agent':'BIOL-DKB-Updater/1.0'})
-    def request():
-        transport_checkpoint(req.full_url)
-        with urllib.request.urlopen(req,timeout=network_timeout(),context=update_ssl_context()) as response:
-            return urllib.parse.urlsplit(response.url)
-    try:final=retry_download(request,source_url=req.full_url)
+    """One direct asset request; no REST quota and no release web page."""
+    try:data=download(LATEST_RELEASE)
     except urllib.error.HTTPError as exc:
-        if exc.code not in (404,405):raise
-        # Preserve old/no-latest endpoint compatibility without using REST for
-        # the ordinary public release check on every PC.
+        if exc.code!=404:raise
         return stable_history(cfg)
-    prefix='/'+cfg['repository']+'/releases/tag/'
-    if final.scheme!='https' or final.netloc!='github.com' or not final.path.startswith(prefix):
-        raise ValueError('Invalid STABLE release redirect')
-    tag=final.path[len(prefix):]
-    if not re.fullmatch(r'v?\d+\.\d+\.\d+',tag):raise ValueError('Invalid STABLE release tag')
-    assets_base=base+'download/'+tag+'/'
-    return [dict(tag_name=tag,public_asset_base=assets_base,assets=[
-        dict(name=n,browser_download_url=assets_base+n) for n in ('release.json','package-manifest.json')])]
+    release=public_release(json.loads(data).get('tag'))
+    # The same published file under its permanent address: do not fetch it twice.
+    with _shared.lock:_shared.cache.setdefault(release['assets'][0]['browser_download_url'],(time.monotonic(),data))
+    return [release]
 
 
 def public_assets(release,meta):
@@ -1223,7 +1093,7 @@ def update_source(install):
     # Ignore legacy allow_prerelease=true: DEV is selected only through its index.
     cfg=dict(cfg,repository=STABLE_REPOSITORY,allow_prerelease=False,channel='STABLE')
     root=managed_root(install)
-    app=root/'DKB_Auto' if (root/BUNDLE_MANIFEST).is_file() else Path(install)
+    app=root/'DKB_Auto' if bundled(root) else Path(install)
     try:
         choice=json.loads((app/'settings/update-channel.json').read_text(encoding='utf-8-sig'))
         if choice.get('contract')!='dkb-update-channel-v1' or choice.get('channel')!='DEV':return cfg
@@ -1240,235 +1110,184 @@ def inspect_release(install):
 def _inspect_release(install):
     """Read-only structured check; safe while the app holds its instance mutex."""
     cfg = update_source(install)
+    root=managed_root(install);old=installed_manifest(root);current=installed_version(root)
+    if old['project'] != cfg['project']:raise ValueError('Install project mismatch')
+    _request_local.versions=dict(current_version=current,channel=cfg['channel'])
     # Small independent jitter spreads simultaneous fleet checks without a
     # shared service, lock, token, timer or background worker.
-    delay=random.uniform(0,2)
-    if _cancel_event is not None:
-        if _cancel_event.wait(delay):download_checkpoint()
-    else:time.sleep(delay)
-    old = installed_manifest(install)
-    if old['project'] != cfg['project']:
-        raise ValueError('Install project mismatch')
-    if cfg['channel']=='DEV':
-        choices=dev_releases(cfg)
-    else:
-        choices=stable_latest(cfg)
-    if not choices:
-        raise ValueError('No permitted published release')
-    release = max(choices,key=lambda r:version_key(r['tag_name']))
-    assets = {a['name']: a['browser_download_url'] for a in release['assets']}
-    meta_data=download(assets['release.json']);meta=json.loads(meta_data)
-    assets=public_assets(release,meta)
-    if meta.get('contract') != 'biol-project-update-v1' or meta['project'] != cfg['project'] or meta['repository'] != cfg['repository'] or meta['tag'] != release['tag_name']:
+    pause(random.uniform(0,2))
+    choices=dev_releases(cfg) if cfg['channel']=='DEV' else stable_latest(cfg)
+    if not choices:raise ValueError('No permitted published release')
+    release=max(choices,key=lambda r:version_key(r['tag_name']))
+    links={a['name']:a['browser_download_url'] for a in release['assets']}
+    meta_data=download(links['release.json']);meta=json.loads(meta_data)
+    if (meta.get('contract'),meta.get('project'),meta.get('repository'),meta.get('tag'))!=(
+            'biol-project-update-v1',cfg['project'],cfg['repository'],release['tag_name']):
         raise ValueError('Release identity mismatch')
-    if version_key(meta['version'])!=version_key(release['tag_name']):
-        raise ValueError('Release version mismatch')
-    manifest_data = download(assets['package-manifest.json'])
+    if version_key(meta['version'])!=version_key(release['tag_name']):raise ValueError('Release version mismatch')
+    _request_local.versions['target_version']=meta['version']
+    manifest_data=download_verified(links['package-manifest.json'],meta['package_manifest_sha256'],'Release manifest SHA256 mismatch')
     verify_dev_documents(release,cfg,meta_data,manifest_data,meta)
-    if hashlib.sha256(manifest_data).hexdigest() != meta['package_manifest_sha256']:
-        raise ValueError('Release manifest SHA256 mismatch')
-    new = json.loads(manifest_data)
-    if new['project']!=cfg['project'] or new['runtime_version']!=meta['runtime_version']:
+    new=json.loads(manifest_data)
+    if new.get('project')!=cfg['project'] or new.get('runtime_version')!=meta['runtime_version']:
         raise ValueError('Release manifest identity mismatch')
-    bundle=old.get('contract')==BUNDLE_CONTRACT
-    app=managed_root(install)/old['app_dir'] if bundle else Path(install)
-    current=json.loads((app/'runtime/products'/(old['project']+'.json')).read_text(encoding='utf-8'))['app_version']
-    result=dict(version=meta['version'],current_version=current,metadata=meta,assets=assets,
-                update_source=cfg, release_source=release,
-                manifest_sha256=meta['package_manifest_sha256'], target_manifest=new)
+    result=dict(version=meta['version'],current_version=current,metadata=meta,assets=public_assets(release,meta),
+                update_source=cfg,release_source=release,release_choices=choices,
+                manifest_sha256=meta['package_manifest_sha256'],target_manifest=new)
     if version_key(meta['version'])<=version_key(current):return dict(result,state='current')
-    result['repair_candidates']=[dict(tag_name=r['tag_name'],assets=r['assets'],
-        **({'dev_record':r['dev_record']} if cfg['channel']=='DEV' else {}))
-        for r in choices if version_key(r['tag_name'])<=version_key(meta['version'])]
-    if bundle and new.get('contract')!=BUNDLE_CONTRACT:raise ValueError('Bundle update contract missing')
-    if not bundle and new.get('contract')==BUNDLE_CONTRACT:return dict(result,state='full_install_required')
-    if not bundle and old['runtime_version'] != meta['runtime_version']:return dict(result,state='runtime_required')
-    if not bundle and old.get('launcher',{}).get('base_version')!=meta.get('base_version'):return dict(result,state='base_required')
-    baseline = {p: h for p, h in old['files'].items() if not user_file(p)}
-    actual = hashlib.sha256(json.dumps(baseline, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
-    if actual != meta['base_files_sha256']:
-        if bundle:
-            if new.get('app_dir')!='DKB_Auto':raise ValueError('Invalid latest bundle identity')
-            # Intermediate ZIPs are file sources only; install latest once.
-            return dict(result,state='available',direct_delta=True,
-                release_candidates=[dict(tag_name=r['tag_name'],assets=r['assets'],
-                    **({'dev_record':r['dev_record']} if cfg['channel']=='DEV' else {})) for r in choices
-                    if version_key(r['tag_name'])<=version_key(meta['version'])
-                    and (cfg['channel']=='DEV' or '-dev.' in current
-                         or version_key(current)<version_key(r['tag_name']))])
-        return dict(result,state='baseline_mismatch')
+    if not bundled(root):return dict(result,state='full_install_required')
+    bundle_manifest(manifest_data)
     return dict(result,state='available')
 
 
-def prepare_update(install):
+def prepare_update(install,offer=None,*,repair=False,spread=0):
+    """Download and verify exactly the files that differ from the target release.
+
+    `offer` is an inspect_release() result the user/Manager already approved; a
+    newer release published meanwhile neither replaces nor cancels it.
+    """
     with update_request(install,'prepare',1200):
-        prepared=_prepare_update(install)
-        try:
-            verify_prepared_update(install,prepared)
-            return prepared
-        except BaseException:
-            shutil.rmtree(prepared['download_dir'],ignore_errors=True);raise
+        if spread:pause(random.uniform(0,spread))
+        root=managed_root(install);cfg=update_source(install)
+        if (offer and offer.get('state')=='available' and offer.get('target_manifest')
+                and offer['update_source']==cfg and offer['current_version']==installed_version(root)):
+            result=dict(offer)
+            _request_local.versions=dict(current_version=offer['current_version'],target_version=offer['version'],channel=cfg['channel'])
+        else:result=_inspect_release(root)
+        latest=result['version']==installed_version(root)
+        if result['state']!='available' and not (repair and result['state']=='current' and latest):
+            raise ValueError('Project update is not applicable: '+result['state'])
+        log_update(root,'준비 시작 · 현재=%s 대상=%s 채널=%s'%(result['current_version'],result['version'],cfg['channel']))
+        return _prepare_files(root,cfg,result,repair=repair)
+
+
+def differing_files(root,files):
+    """One pass over real bytes: no baseline, journal or old manifest is trusted."""
+    def differs(item):
+        download_checkpoint_worker()
+        return None if matches(safe(root,item[0]),item[1]) else item
+    cancel=_cancel_event
+    def download_checkpoint_worker():
+        if cancel is not None and cancel.is_set():raise InterruptedError('Update download cancelled')
+    with ThreadPoolExecutor(4) as pool:found=[item for item in pool.map(differs,sorted(files.items())) if item]
+    download_checkpoint()
+    return dict(found)
+
+
+def _prepare_files(root,cfg,result,*,repair=False):
+    old=installed_manifest(root);meta=result['metadata']
+    data=download_verified(result['assets']['package-manifest.json'],result['manifest_sha256'],'Release manifest SHA256 mismatch')
+    target=bundle_manifest(data)
+    if target.get('app_version')!=result['version']:raise ValueError('Target version mismatch')
+    files=target['files']
+    report_progress('설치 파일 확인 중...')
+    needed=differing_files(root,files)
+    damaged=[n for n in needed if old['files'].get(n)==files[n]]
+    if damaged:log_update(root,'손상·누락 파일 %d개 자동 복구 · %s'%(len(damaged),', '.join(damaged[:5])))
+    folder=Path(tempfile.mkdtemp(prefix='biol-project-delta-'));archive=folder/'update.zip'
+    cache=root/'.update/cache';problems=[]
+    try:
+        # Payloads are already compressed for transfer; storing avoids redoing it.
+        with zipfile.ZipFile(archive,'w',zipfile.ZIP_STORED) as output:
+            def take(name,content,*,keep=False):
+                if name not in needed or hashlib.sha256(content).hexdigest()!=needed[name]:return False
+                output.writestr(name,content)
+                if keep and len(content)>=262144:
+                    # A retry after a dropped connection resumes from here.
+                    try:
+                        if not linked(cache.parent) and not linked(cache):
+                            cache.mkdir(parents=True,exist_ok=True);(cache/needed[name]).write_bytes(content)
+                    except OSError:pass
+                del needed[name];return True
+            if cache.is_dir() and not linked(cache):
+                for name,sha in list(needed.items()):
+                    if matches(cache/sha,sha):take(name,(cache/sha).read_bytes())
+            for source in payload_sources(result,cfg):
+                if not needed:break
+                try:source(needed,take)
+                except (InterruptedError,UpdateDeferred):raise
+                except Exception as exc:
+                    # Another published source may still hold the same verified file.
+                    problems.append(exc);log_update(root,'다운로드 경로 실패 · 다음 경로 시도 · '+failure_reason(exc))
+            if needed:
+                missing=sorted(needed)
+                error=problems[0] if problems else ValueError('Verified update files unavailable; installation unchanged: '+', '.join(missing[:5]))
+                error.update_file=missing[0];raise error
+            output.writestr(BUNDLE_MANIFEST,data)
+            # Bind the baseline and channel to the hashed archive across handoff.
+            output.comment=json.dumps(dict(base=result['current_version'],target=result['version'],
+                channel=cfg['channel'],repair=repair,manifest=result['manifest_sha256'])).encode()
+        kept=('version','current_version','metadata','assets','update_source','manifest_sha256','state')
+        return dict({k:result[k] for k in kept},archive=str(archive),download_dir=str(folder),sha256=digest(archive))
+    except BaseException:
+        shutil.rmtree(folder,ignore_errors=True);raise
+
+
+def payload_sources(result,cfg):
+    """Published ZIPs in order of cost. Hashes, not the source, decide validity."""
+    meta,assets=result['metadata'],result['assets']
+    def whole(url,sha):
+        def read(needed,take):
+            with zipfile.ZipFile(io.BytesIO(download_verified(url,sha,'ZIP SHA256 mismatch'))) as z:
+                for name in set(z.namelist()).intersection(needed):take(name,z.read(name))
+        return read
+    def selected(url,manifest=True):
+        def read(needed,take):
+            with RemoteDelta(url) as remote,zipfile.ZipFile(remote) as z:
+                wanted=[i for i in z.infolist() if i.filename in needed]
+                if wanted and manifest:
+                    # Skip transferring files this payload has in another version.
+                    known=json.loads(z.read(BUNDLE_MANIFEST))['files']
+                    wanted=[i for i in wanted if known.get(i.filename)==needed[i.filename]]
+                if wanted:report_progress('필요한 파일 다운로드 중 · %d개'%len(wanted))
+                for info in sorted(wanted,key=lambda i:i.header_offset):
+                    download_checkpoint();take(info.filename,z.read(info),keep=True)
+        return read
+    def release(tag):
+        def read(needed,take):selected(INSTALLER_PAYLOAD%tag.lstrip('v'))(needed,take)
+        return read
+    def history(needed,take):
+        """Last resort: the newest intermediate delta holding each missing file."""
+        choices=(result['release_choices'] if cfg['channel']=='DEV'
+                 else stable_history(cfg,meta,result['release_source']))
+        limit=version_key(result['version'])
+        for item in sorted(choices,key=lambda r:version_key(r['tag_name']),reverse=True):
+            if not needed:return
+            if version_key(item['tag_name'])>=limit:continue
+            for asset in item['assets']:
+                name=asset['name']
+                if name.endswith('_Update.zip') or name.endswith('_Auto.zip'):
+                    try:selected(asset['browser_download_url'],manifest=name.endswith('_Auto.zip'))(needed,take)
+                    except urllib.error.HTTPError as exc:
+                        if exc.code!=404:raise
+    yield whole(assets[meta['delta']['name']],meta['delta']['sha256'])
+    if meta.get('full'):yield selected(assets[meta['full']['name']])
+    if cfg['channel']!='DEV':yield release(result['release_source']['tag_name'])
+    else:
+        yield history
+        def stable(needed,take):release(stable_latest(cfg)[-1]['tag_name'])(needed,take)
+        yield stable
+        return
+    yield history
 
 
 def verify_prepared_update(install,prepared,*,final_check=False):
-    """Read-only preflight. Backup rotation/staging belong exclusively to apply()."""
-    root=managed_root(install);old=installed_manifest(root)
-    download_checkpoint()
-    if digest(root/manifest_name(root))!=prepared['installed_manifest_sha256']:
-        raise ValueError('Installed baseline changed after download')
+    """Read-only gate before the handoff; apply() verifies every file again."""
     if update_source(install)!=prepared['update_source']:raise ValueError('Update channel changed')
-    # apply() immediately repeats ZIP/file verification under app_closed. At
-    # this final gate check only identity/baseline, avoiding a third full scan.
-    if final_check:return True
-    archive=Path(prepared['archive'])
-    if digest(archive)!=prepared['sha256']:raise ValueError('ZIP SHA256 mismatch')
-    marker=BUNDLE_MANIFEST if old.get('contract')==BUNDLE_CONTRACT else 'package-manifest.json'
-    with zipfile.ZipFile(archive) as z:
-        names=z.namelist()
-        if len({n.casefold() for n in names})!=len(names):raise ValueError('Duplicate ZIP paths')
-        new=json.loads(z.read(marker))
-        if new.get('project')!=old['project']:raise ValueError('Project mismatch')
-        if old.get('contract')==BUNDLE_CONTRACT and (new.get('contract')!=BUNDLE_CONTRACT or new.get('app_dir')!='DKB_Auto'):
-            raise ValueError('Invalid bundle update')
-        if any(user_file(n) for n in (*new['files'],*new.get('removed',[]))):raise ValueError('User files cannot be updated or deleted')
-        removed={n for n in set(old['files'])-set(new['files']) if not user_file(n)}
-        if removed!=set(new.get('removed',[])):raise ValueError('Deletion manifest mismatch')
-        for name in names:
-            download_checkpoint();safe(root,name)
-            if name==marker:continue
-            data=z.read(name)
-            if name=='license.dat' and len(data)<=512 and json.loads(data.decode('utf-8-sig'))=={'license_key':''}:continue
-            if name not in new['files'] or hashlib.sha256(data).hexdigest()!=new['files'][name]:
-                raise ValueError('Delta file SHA256 mismatch: '+name)
-        for name,value in new['files'].items():
-            download_checkpoint();safe(root,name)
-            if name not in names and (old['files'].get(name)!=value or not safe(root,name).is_file() or digest(safe(root,name))!=value):
-                raise ValueError('Verified replacement missing: '+name)
+    if not final_check and digest(prepared['archive'])!=prepared['sha256']:raise ValueError('ZIP SHA256 mismatch')
+    if installed_version(install)!=prepared['current_version']:raise ValueError('Installed version changed; check again')
+    if version_key(prepared['version'])<=version_key(prepared['current_version']):raise ValueError('Target is not newer')
     return True
-
-
-def _prepare_update(install):
-    result=inspect_release(install)
-    if result['state']!='available':raise ValueError('Project delta is not applicable: '+result['state'])
-    root=managed_root(install)
-    # Never archive/prune a backup, copy user files or stage the installation
-    # while its worker is running. apply() repeats these checks after shutdown.
-    backup,stage,lock=workspace(root,create=False)
-    legacy=tuple(root.with_name(root.name+s) for s in ('.update-stage','.update-lock'))
-    if (stage.exists() or lock.exists() or any((backup.parent/n).exists() for n in ('transaction.json','transaction.tmp'))
-            or any(p.exists() for p in legacy)):
-        raise RuntimeError('Previous update pending; inspect before applying')
-    unbacked=backup.parent/UNBACKED_MARKER
-    if unbacked.exists() and json.loads(unbacked.read_text(encoding='utf-8')).get('state')!='complete':
-        raise RuntimeError('Previous update interrupted; inspect before applying')
-    result=dict(result,installed_manifest_sha256=digest(root/manifest_name(root)))
-    meta=result['metadata']
-    old=installed_manifest(root)
-    damaged=[]
-    report_progress('설치 파일 복구 필요 여부 확인 중...')
-    for name,value in old['files'].items():
-        if user_file(name):continue
-        path=safe(root,name)
-        if not path.is_file() or digest(path)!=value:damaged.append(name)
-    if damaged and old.get('contract')!=BUNDLE_CONTRACT:
-        raise ValueError('Damaged legacy installation requires verified bundle migration')
-    if damaged:
-        report_progress('설치 파일 복구 준비 · '+str(len(damaged))+'개')
-    if result.get('direct_delta') or damaged:
-        result=dict(result, repair_files=damaged)
-        if result['update_source']['channel']=='STABLE' and result.get('release_source',{}).get('public_asset_base'):
-            # Historical sources are needed only for actual old/damaged
-            # installs, never for the Manager's read-only batch check.
-            choices=stable_history(result['update_source'],result['metadata'],result['release_source'])
-            choices=[r for r in choices if version_key(r['tag_name'])<=version_key(result['version'])]
-            if choices:
-                result['release_candidates']=choices;result['repair_candidates']=choices
-        # Latest verified release is also a file source when the baseline matches.
-        if damaged and result.get('repair_candidates'):
-            result['release_candidates']=result['repair_candidates']
-        result.setdefault('release_candidates', [])
-        if not result['release_candidates']:
-            result['release_candidates']=[result['release_source']]
-        return prepare_direct_delta(install,result)
-    data=download(result['assets'][meta['delta']['name']])
-    if hashlib.sha256(data).hexdigest()!=meta['delta']['sha256']:raise ValueError('ZIP SHA256 mismatch')
-    folder=Path(tempfile.mkdtemp(prefix='biol-project-delta-'))
-    archive=folder/'update.zip'
-    try:
-        archive.write_bytes(data)
-        with zipfile.ZipFile(archive) as z:
-            marker=BUNDLE_MANIFEST if installed_manifest(install).get('contract')==BUNDLE_CONTRACT else 'package-manifest.json'
-            if hashlib.sha256(z.read(marker)).hexdigest()!=result['manifest_sha256']:
-                raise ValueError('Delta manifest SHA256 mismatch')
-        return dict(result,archive=str(archive),download_dir=str(folder),sha256=meta['delta']['sha256'])
-    except BaseException:
-        shutil.rmtree(folder);raise
-
-
-def prepare_direct_delta(install,result):
-    old=installed_manifest(install);new=dict(result['target_manifest'])
-    needed={n:h for n,h in new['files'].items()
-            if old['files'].get(n)!=h or n in result.get('repair_files',())}
-    new['removed']=sorted(set(old['files'])-set(new['files']))
-    new['update_base_files_sha256']=files_baseline(old['files'])
-    if any(user_file(n) for n in (*new['files'],*new['removed'])):
-        raise ValueError('User files cannot be updated or deleted')
-    folder=Path(tempfile.mkdtemp(prefix='biol-project-delta-'));archive=folder/'update.zip'
-    cfg=update_source(install)
-    if cfg!=result.get('update_source'):raise ValueError('Update channel changed; check again')
-    try:
-        with zipfile.ZipFile(archive,'w',zipfile.ZIP_DEFLATED) as output:
-            for candidate in sorted(result['release_candidates'],key=lambda r:version_key(r['tag_name']),reverse=True):
-                if not needed:break
-                cm,cn,assets=release_documents(candidate,cfg)
-                if cn.get('contract')!=BUNDLE_CONTRACT or cn.get('app_dir')!='DKB_Auto':
-                    raise ValueError('Invalid delta source bundle')
-                matching={n for n,h in needed.items() if cn['files'].get(n)==h}
-                if not matching:continue
-                with RemoteDelta(assets[cm['delta']['name']]) as remote,zipfile.ZipFile(remote) as source:
-                    names=source.namelist()
-                    if len({n.casefold() for n in names})!=len(names):raise ValueError('Duplicate ZIP paths')
-                    if hashlib.sha256(source.read(BUNDLE_MANIFEST)).hexdigest()!=cm['package_manifest_sha256']:
-                        raise ValueError('Delta manifest SHA256 mismatch')
-                    for name in sorted(matching.intersection(names)):
-                        safe(folder,name)
-                        report_progress('변경 파일 다운로드: '+name)
-                        data=source.read(name)
-                        if hashlib.sha256(data).hexdigest()!=needed[name]:raise ValueError('Delta file SHA256 mismatch: '+name)
-                        output.writestr(name,data);del needed[name]
-                remaining=matching.intersection(needed)
-                if remaining and cm.get('full'):
-                    # A dependency may exist only in an older Full. Use it only
-                    # when its authenticated source manifest has the exact
-                    # latest target hash; never downgrade a dependency.
-                    with RemoteDelta(assets[cm['full']['name']]) as remote,zipfile.ZipFile(remote) as source:
-                        names=source.namelist()
-                        if len({n.casefold() for n in names})!=len(names):raise ValueError('Duplicate ZIP paths')
-                        if hashlib.sha256(source.read(BUNDLE_MANIFEST)).hexdigest()!=cm['package_manifest_sha256']:
-                            raise ValueError('Repair manifest SHA256 mismatch')
-                        for name in sorted(remaining.intersection(names)):
-                            safe(folder,name)
-                            report_progress('복구 파일 다운로드: '+name)
-                            data=source.read(name)
-                            if hashlib.sha256(data).hexdigest()!=needed[name]:raise ValueError('Repair file SHA256 mismatch: '+name)
-                            output.writestr(name,data);del needed[name]
-            if needed:raise ValueError('Verified repair files unavailable; installation unchanged: '+', '.join(sorted(needed)))
-            output.writestr(BUNDLE_MANIFEST,json.dumps(new,ensure_ascii=False,indent=2).encode('utf-8'))
-        prepared={k:v for k,v in result.items() if k not in ('target_manifest','release_candidates','repair_candidates','release_source')}
-        return dict(prepared,archive=str(archive),download_dir=str(folder),sha256=digest(archive))
-    except BaseException:
-        shutil.rmtree(folder);raise
 
 
 def github_update(install, check=False):
     result=inspect_release(install)
     if result['state']=='current':return 'Already current: '+result['version']
     if result['state']!='available':raise ValueError('Project update blocked: '+result['state'])
-    if check:
-        return 'Matching delta available: '+result['metadata']['tag']
-    prepared=prepare_update(install)
+    if check:return 'Update available: '+result['metadata']['tag']
+    prepared=prepare_update(install,result)
     try:return apply(install,prepared['archive'],prepared['sha256'])
-    finally:shutil.rmtree(prepared['download_dir'])
+    finally:shutil.rmtree(prepared['download_dir'],ignore_errors=True)
 
 
 if __name__ == '__main__':
@@ -1477,17 +1296,24 @@ if __name__ == '__main__':
     p.add_argument('--zip')
     p.add_argument('--sha256')
     p.add_argument('--recover', action='store_true')
+    p.add_argument('--repair', action='store_true')
     p.add_argument('--finish', action='store_true')
     p.add_argument('--github', action='store_true')
     p.add_argument('--check', action='store_true')
     a = p.parse_args()
     if a.check and not a.github: p.error('--check requires --github')
-    modes = [a.recover, a.finish, a.github, bool(a.zip and a.sha256)]
-    if sum(map(bool, modes)) != 1: p.error('Choose exactly one of --github, --zip/--sha256, --recover, --finish')
-    if a.recover and (Path(a.install)/'.update').exists():
-        print(recover_interrupted(a.install));sys.exit(0)
-    with app_closed(a.install):
-        if a.recover: print(recover(a.install))
-        elif a.finish: print(finish(a.install))
-        elif a.github: print(github_update(a.install, a.check))
-        else: print(apply(a.install, a.zip, a.sha256))
+    modes = [a.recover, a.repair, a.finish, a.github, bool(a.zip and a.sha256)]
+    if sum(map(bool, modes)) != 1: p.error('Choose exactly one of --github, --repair, --zip/--sha256, --recover, --finish')
+    set_progress_callback(lambda message:print(message,flush=True))
+    try:
+        if a.check: print(github_update(a.install, True)); sys.exit(0)
+        with app_closed(a.install, wait=30):
+            if a.recover: print(recover(a.install))
+            elif a.repair: print(repair(a.install))
+            elif a.finish: print(finish(a.install))
+            elif a.github: print(github_update(a.install))
+            else: print(apply(a.install, a.zip, a.sha256))
+    except Exception as exc:
+        details=vars(exc).get('update_failure') or failure_details(exc,'repair' if a.repair else 'apply')
+        print(describe_failure(details));print(json.dumps(details,ensure_ascii=False))
+        sys.exit(1)

@@ -2,7 +2,7 @@
   "runtime_version": "1.1.0",
   "project": "DKB",
   "files": {
-    "updater.py": "c76485fa3ab32bfca7e52d16012b67e6f5d3dca463a9531532b633779719925a",
+    "updater.py": "4dd8fcc5d900f41f5612737aa521b342f12c3849d5321b521214ba7393a482c8",
     "update.cmd": "e97d9d09a127c3e7216203b83ceb8284d022b6f3dafcb7e9b89004afd0eb2342",
     "update-config.json": "bfd82d1c52bc419862d510529cb03c1c555b37bf6bcbb415af6ed9a674284103",
     "dev-devices.json": "f705a644e6fdf1ecfbb3f74c0d5ed9918a8c95d23becd9b7aa75f388bcf8f108"
