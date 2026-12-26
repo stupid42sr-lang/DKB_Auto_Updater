@@ -666,6 +666,8 @@ def failure_details(exc,stage,**extra):
 def describe_failure(value):
     """One short Korean line for the log, the user and Manager's status text."""
     reason=str(value.get('reason',''))
+    if reason=='http_403' and value.get('stage') in ('discovery','index'):
+        return '업데이트 승인 거절 · DKB 라이선스 및 등록 장치를 확인해 주세요.'
     text=STAGES.get(value.get('stage'),'업데이트')+' 실패 · '+(REASONS.get(reason) or ('서버 오류 HTTP '+reason[5:] if reason.startswith('http_') else value.get('detail') or reason))
     if value.get('file'):text+=' · '+str(value['file']).rsplit('/',1)[-1]
     if value.get('retries'):text+=' · 재시도 %d회'%value['retries']
@@ -705,12 +707,15 @@ def update_request(install,stage,seconds,wait=0):
         with mutex(request_mutex(root),max(0,end-time.monotonic())) as owned:
             if not owned:raise UpdateDeferred(stage,'busy')
             _request_local.root=key
+            _request_local.install=root
+            _request_local.credentials=None
             with request_budget(seconds,stage):yield
     except Exception as exc:
         attach_failure(exc,stage,root if stage!='check' else None)
         raise
     finally:
         _request_local.root=prior_root;_request_local.network_stage=None
+        _request_local.install=None;_request_local.credentials=None
         if registered:
             with _shared.lock:_shared.jobs.discard(key)
 
@@ -799,6 +804,113 @@ def retry_download(operation,*,index_swap=False,source_url=None):
             if left is not None and left<=0:raise
 
 
+ASSET_GATEWAY='https://15-165-186-48.sslip.io/api/dkb/update/asset'
+
+
+IDENTITY_SHA256='75520c815601f3a12072c51d3cf79954f540c13abf06544df63708f64e9c1217'
+# Compressed, byte-identical copy of the pinned 1.1.0 identity module for standalone repair.
+_RESCUE_IDENTITY=(
+    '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'
+)
+
+
+def _identity_bytes(root):
+    import base64,zlib
+    for folder in ('BIOL_Project_Base','BIOL_Runtime'):
+        path=root/folder/'1.1.0/code/biol_base/device_identity_v3.py'
+        try:
+            with path.open('rb') as f:data=f.read(65536)
+        except OSError:continue
+        if hashlib.sha256(data).hexdigest()==IDENTITY_SHA256:return data
+    data=zlib.decompress(base64.b64decode(_RESCUE_IDENTITY,validate=True))
+    if hashlib.sha256(data).hexdigest()!=IDENTITY_SHA256:
+        raise ValueError('DKB device module integrity failure')
+    return data
+
+
+def _device_proof(root):
+    # GUI reuses the hardware observation from license_entry. Standalone repair
+    # may run elevated, so never import arbitrary code from the install directory.
+    hardware=sys.modules.get('biol_base.device_identity_v3')
+    if hardware is None:
+        import types
+        hardware=types.ModuleType('dkb_verified_identity')
+        exec(compile(_identity_bytes(root),'<DKB verified device identity>','exec'),hardware.__dict__)
+    proof=hardware.hardware_fingerprint_v3()
+    if proof:return proof
+    # Same single-category fallback as project_adapter.license_identity.
+    values=hardware._collect()
+    fields={}
+    for field in ('smbios_uuid','baseboard_serial','physical_disk_serial'):
+        raw=values.get(field,[])
+        if isinstance(raw,str):raw=[raw]
+        if not isinstance(raw,(list,tuple)):continue
+        valid=sorted({x for v in raw if (x:=hardware._normalize(field,v))})
+        if valid:fields[field]=valid
+    if not fields:raise ValueError('DKB 장치 인증 정보를 확인해 주세요.')
+    body=json.dumps(dict(schema='hardware-fingerprint-v3',hardware=fields),sort_keys=True,separators=(',',':'))
+    return hashlib.sha256(body.encode()).hexdigest()
+
+
+def _credentials():
+    if getattr(_request_local,'credentials',None):return _request_local.credentials
+    root=getattr(_request_local,'install',None)
+    if root is None:raise ValueError('DKB update session required')
+    app=root/'DKB_Auto' if bundled(root) else root
+    try:
+        key=json.loads((app/'license.dat').read_text(encoding='utf-8-sig'))['license_key']
+        key=key.replace('\u200b','').strip()
+        if not 12<=len(key)<=128:raise ValueError()
+    except (OSError,ValueError,AttributeError,KeyError,TypeError):
+        raise ValueError('DKB 라이선스 인증 후 업데이트해 주세요.') from None
+    credentials=dict(license_key=key,hardware=_device_proof(root),
+                     channel=_request_local.versions.get('channel','STABLE'))
+    _request_local.credentials=credentials
+    return credentials
+
+
+def _asset_request(url,headers):
+    # Old manifest URLs are identifiers only. Never send credentials to those URLs.
+    parsed=urllib.parse.urlsplit(url)
+    prefix='/'+STABLE_REPOSITORY+'/releases/download/'
+    if url==LATEST_RELEASE:
+        tag,name='latest','release.json'
+    elif parsed.scheme=='https' and parsed.netloc=='github.com' and parsed.path.startswith(prefix):
+        tag,name=parsed.path[len(prefix):].split('/',1)
+        name=urllib.parse.unquote(name)
+        if tag=='installer-stable':
+            match=re.fullmatch(r'DKB_Auto-([0-9]+\.[0-9]+\.[0-9]+)\.zip',name)
+            if not match:raise ValueError('Invalid DKB repair asset')
+            tag,name='v'+match[1],'DKB_Auto.zip'
+    else:raise ValueError('Unexpected DKB asset source')
+    if not re.fullmatch(r'[a-zA-Z0-9_.-]+',name):raise ValueError('Invalid DKB asset')
+    body=json.dumps(dict(_credentials(),tag=tag,name=name)).encode()
+    return urllib.request.Request(ASSET_GATEWAY,data=body,headers={**headers,'Content-Type':'application/json',
+                                  'Cache-Control':'no-store'})
+
+
 def _download_uncached(url):
     if urllib.parse.urlparse(url).scheme != 'https':
         raise ValueError('HTTPS download required')
@@ -818,7 +930,7 @@ def _download_uncached(url):
             request_url=urllib.parse.urlunsplit(parsed._replace(query=urllib.parse.urlencode(query)))
         if mutable_index or url==LATEST_RELEASE:
             headers.update({'Accept':'application/octet-stream','Cache-Control':'no-cache','Pragma':'no-cache'})
-        req=urllib.request.Request(request_url,headers=headers)
+        req=_asset_request(request_url,headers)
         with urllib.request.urlopen(req, timeout=network_timeout(),context=update_ssl_context()) as response:
             if urllib.parse.urlparse(response.url).scheme != 'https':
                 raise ValueError('Insecure redirect rejected')
@@ -909,8 +1021,10 @@ class RemoteDelta(io.RawIOBase):
             # counts against the request limit shared by all PCs on one IP.
             url=self.resolved or self.url
             transport_checkpoint(url)
-            req=urllib.request.Request(url,headers={'User-Agent':'BIOL-DKB-Updater/1.0',
-                'Range':f'bytes={start}-{end}','Accept-Encoding':'identity'})
+            headers={'User-Agent':'BIOL-DKB-Updater/1.0',
+                     'Range':f'bytes={start}-{end}','Accept-Encoding':'identity'}
+            req=(urllib.request.Request(url,headers=headers) if self.resolved
+                 else _asset_request(url,headers))
             try:response=urllib.request.urlopen(req,timeout=network_timeout(),context=update_ssl_context())
             except urllib.error.HTTPError as exc:
                 if self.resolved and exc.code in (400,401,403,404,410):
@@ -927,7 +1041,8 @@ class RemoteDelta(io.RawIOBase):
                 download_checkpoint()
                 if len(data)<end-start+1:raise http.client.IncompleteRead(data,end-start+1-len(data))
                 if len(data)>end-start+1:raise ValueError('Invalid delta range length')
-                self.length=length;self.resolved=response.url
+                self.length=length
+                self.resolved=response.url if response.url!=ASSET_GATEWAY else None
                 return data
         return retry_download(request,source_url=self.url)
 
@@ -1009,10 +1124,7 @@ def public_release(tag,names=('release.json','package-manifest.json')):
 
 def stable_latest(cfg):
     """One direct asset request; no REST quota and no release web page."""
-    try:data=download(LATEST_RELEASE)
-    except urllib.error.HTTPError as exc:
-        if exc.code!=404:raise
-        return stable_history(cfg)
+    data=download(LATEST_RELEASE)
     release=public_release(json.loads(data).get('tag'))
     # The same published file under its permanent address: do not fetch it twice.
     with _shared.lock:_shared.cache.setdefault(release['assets'][0]['browser_download_url'],(time.monotonic(),data))
@@ -1207,6 +1319,8 @@ def _prepare_files(root,cfg,result,*,repair=False):
                 try:source(needed,take)
                 except (InterruptedError,UpdateDeferred):raise
                 except Exception as exc:
+                    if isinstance(exc,urllib.error.HTTPError) and exc.code in (401,403) and exc.url==ASSET_GATEWAY:
+                        raise
                     # Another published source may still hold the same verified file.
                     problems.append(exc);log_update(root,'다운로드 경로 실패 · 다음 경로 시도 · '+failure_reason(exc))
             if needed:
